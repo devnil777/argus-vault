@@ -1,6 +1,10 @@
 """Unit tests for backuper.config: loading, normalization, error matrix."""
 
+import json
+
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ed25519
 
 from backuper.config import (
     ConfigError,
@@ -8,8 +12,24 @@ from backuper.config import (
     load_config,
     normalize_exclude_dir,
     normalize_ext,
+    private_key_path,
+    resolve_allow_shared_files,
+    rewrite_config_with_public_keys,
     semantic_key,
 )
+from backuper.crypto import generate_recipient_keypair, load_public_pem
+
+
+@pytest.fixture(scope="module")
+def recipient_pem() -> bytes:
+    """One RSA public key PEM reused across the module (keygen is slow)."""
+    return generate_recipient_keypair()[1]
+
+
+def _block(pem: bytes) -> str:
+    """Render a PEM as a YAML literal block (indented)."""
+    body = "\n".join("  " + line for line in pem.decode("ascii").strip().splitlines())
+    return "|\n" + body + "\n"
 
 
 def write_cfg(dir_path, text, name="config.yaml"):
@@ -163,6 +183,41 @@ def test_semantic_key_detects_real_changes():
     assert semantic_key(a) != semantic_key(other)
 
 
+def test_allow_shared_files_parsing():
+    assert config_from_bytes(b"source: C:/Data\nallow_shared_files: true\n").allow_shared_files is True
+    assert config_from_bytes(b"source: C:/Data\nallow_shared_files: false\n").allow_shared_files is False
+    # key absent -> None (tri-state, needed for precedence)
+    assert config_from_bytes(b"source: C:/Data\n").allow_shared_files is None
+
+
+@pytest.mark.parametrize("value", ["1", "0", "'yes'", "3.5", "[]", "{}"])
+def test_allow_shared_files_rejects_non_bool(value):
+    with pytest.raises(ConfigError) as ei:
+        config_from_bytes(f"source: C:/Data\nallow_shared_files: {value}\n".encode())
+    assert "allow_shared_files" in str(ei.value)
+
+
+def test_allow_shared_files_not_part_of_semantic_key():
+    off = config_from_bytes(b"source: C:/Data\nallow_shared_files: false\n")
+    on = config_from_bytes(b"source: C:/Data\nallow_shared_files: true\n")
+    assert semantic_key(off) == semantic_key(on)
+
+
+def test_resolve_allow_shared_files_precedence():
+    unset = config_from_bytes(b"source: C:/Data\n")
+    on = config_from_bytes(b"source: C:/Data\nallow_shared_files: true\n")
+    off = config_from_bytes(b"source: C:/Data\nallow_shared_files: false\n")
+    # CLI wins over any config
+    assert resolve_allow_shared_files(False, on) is False
+    assert resolve_allow_shared_files(True, off) is True
+    # first config that sets it wins
+    assert resolve_allow_shared_files(None, unset, off, on) is False
+    assert resolve_allow_shared_files(None, unset, on, off) is True
+    # nothing sets it -> False
+    assert resolve_allow_shared_files(None, unset, None) is False
+    assert resolve_allow_shared_files(None) is False
+
+
 def test_normalize_ext():
     assert normalize_ext("TMP") == ".tmp"
     assert normalize_ext(" .PST ") == ".pst"
@@ -202,3 +257,141 @@ def test_semantic_key_normalizes_equivalent_absolute_exclude_dirs():
         b"source: 'C:/Data'\nexclude_dirs: ['c:\\data\\cache']\n")
     assert slash.exclude_dirs == [r"c:\data\cache"]
     assert semantic_key(slash) == semantic_key(backslash)
+
+
+# ---------------------------------------------------------------------------
+# Encryption key (recipient only; legacy signing artefacts are ignored)
+# ---------------------------------------------------------------------------
+
+def test_recipient_key_enables_encryption(tmp_path, recipient_pem):
+    src = tmp_path / "data"
+    src.mkdir()
+    p = write_cfg(tmp_path, (
+        f"source: {src.as_posix()}\n"
+        f"recipient_public_key: {_block(recipient_pem)}"
+    ))
+    cfg = load_config(p)
+    assert cfg.encryption_enabled is True
+    assert cfg.recipient_public_pem is not None
+    assert cfg.recipient_key_id is not None
+    assert len(cfg.recipient_key_id) == 32
+
+
+def test_legacy_signing_files_are_ignored(tmp_path, recipient_pem):
+    src = tmp_path / "data"
+    src.mkdir()
+    p = write_cfg(tmp_path, (
+        f"source: {src.as_posix()}\n"
+        f"recipient_public_key: {_block(recipient_pem)}"
+    ))
+    # Both legacy signing files exist and are even corrupted: no effect.
+    (tmp_path / "signing_public.pem").write_text("not a key\n", encoding="utf-8")
+    (tmp_path / "signing_private.pem").write_text("garbage\n", encoding="utf-8")
+
+    cfg = load_config(p)
+    assert cfg.encryption_enabled is True
+    for attr in ("signing_public_pem", "signing_key_id"):
+        assert not hasattr(cfg, attr)
+
+
+def test_legacy_signing_files_without_recipient_stay_unencrypted(tmp_path):
+    src = tmp_path / "data"
+    src.mkdir()
+    p = write_cfg(tmp_path, f"source: {src.as_posix()}\n")
+    (tmp_path / "signing_public.pem").write_text("garbage\n", encoding="utf-8")
+    cfg = load_config(p)
+    assert cfg.encryption_enabled is False
+
+
+def test_legacy_inline_signing_public_key_is_ignored(recipient_pem):
+    text = (
+        "source: C:/Data\n"
+        "signing_public_key: |\n"
+        "  -----BEGIN PUBLIC KEY-----\n"
+        "  garbage\n"
+        "  -----END PUBLIC KEY-----\n"
+    )
+    cfg = config_from_bytes(text.encode("utf-8"))
+    assert cfg.encryption_enabled is False
+    assert not hasattr(cfg, "signing_public_pem")
+
+    with_recipient = text + f"recipient_public_key: {_block(recipient_pem)}"
+    cfg2 = config_from_bytes(with_recipient.encode("utf-8"))
+    assert cfg2.encryption_enabled is True
+
+
+def test_other_unknown_keys_still_rejected():
+    # legacy spelling is tolerated, but a near miss is not
+    with pytest.raises(ConfigError) as ei:
+        config_from_bytes(b"source: C:/Data\nsigning_private_key: x\n")
+    assert "unknown key" in str(ei.value)
+    with pytest.raises(ConfigError):
+        config_from_bytes(b"source: C:/Data\nsigning_public_pem: x\n")
+
+
+def test_non_rsa_recipient_key_is_rejected():
+    private = ed25519.Ed25519PrivateKey.generate()
+    public_pem = private.public_key().public_bytes(
+        serialization.Encoding.PEM,
+        serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    text = f"source: C:/Data\nrecipient_public_key: {_block(public_pem)}"
+    with pytest.raises(ConfigError) as ei:
+        config_from_bytes(text.encode("utf-8"))
+    assert "recipient_public_key" in str(ei.value)
+
+
+def test_semantic_key_is_6_tuple_and_ignores_pem_whitespace(recipient_pem):
+    block_cfg = config_from_bytes(
+        f"source: C:/Data\nrecipient_public_key: {_block(recipient_pem)}".encode())
+    # Same key, JSON-style quoting: different raw whitespace, same semantics.
+    inline_cfg = config_from_bytes(
+        ("source: C:/Data\nrecipient_public_key: "
+         + json.dumps(recipient_pem.decode("ascii")) + "\n").encode("utf-8"))
+
+    key = semantic_key(block_cfg)
+    assert len(key) == 6
+    assert key == semantic_key(inline_cfg)
+    assert key[5] == block_cfg.recipient_key_id
+    assert block_cfg.recipient_public_pem == inline_cfg.recipient_public_pem
+
+    # a different key changes the tuple
+    other_pem = generate_recipient_keypair()[1]
+    other = config_from_bytes(
+        f"source: C:/Data\nrecipient_public_key: {_block(other_pem)}".encode())
+    assert semantic_key(other) != key
+
+    # no key -> None in the tuple
+    assert semantic_key(config_from_bytes(b"source: C:/Data\n"))[5] is None
+
+
+def test_private_key_path_only_accepts_recipient(tmp_path):
+    assert private_key_path(tmp_path / "config.yaml", "recipient") == (
+        tmp_path / "recipient_private.pem")
+    for kind in ("signing", "other", ""):
+        with pytest.raises(ValueError):
+            private_key_path(tmp_path / "config.yaml", kind)
+
+
+def test_rewrite_config_drops_legacy_signing_block(tmp_path, recipient_pem):
+    legacy = (
+        "source: C:/Data\n"
+        "signing_public_key: |\n"
+        "  -----BEGIN PUBLIC KEY-----\n"
+        "  old\n"
+        "  -----END PUBLIC KEY-----\n"
+    )
+    p = write_cfg(tmp_path, legacy)
+    rewrite_config_with_public_keys(p, recipient_pem, force=False)
+
+    cfg = load_config(p)
+    assert cfg.encryption_enabled is True
+    assert load_public_pem(cfg.recipient_public_pem.encode("ascii")) is not None
+
+    # a second, DIFFERENT key is refused without force
+    other_pem = generate_recipient_keypair()[1]
+    with pytest.raises(ConfigError):
+        rewrite_config_with_public_keys(p, other_pem, force=False)
+    rewrite_config_with_public_keys(p, other_pem, force=True)
+    assert load_config(p).recipient_public_pem is not None
+

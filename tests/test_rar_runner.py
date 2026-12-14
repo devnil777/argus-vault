@@ -23,7 +23,7 @@ class FakeRunner:
         self.calls: list[list[str]] = []
 
     def run(self, args, *, cwd=None, stdin_bytes=None, track_stdout=False,
-            stdout_callback=None):
+            stdout_callback=None, **kwargs):
         self.calls.append(list(args))
         return rar_runner.RarResult(cmd=list(args), exit_code=0)
 
@@ -273,6 +273,83 @@ def test_redact_strips_password_from_argv_form():
     args = ["a", "-y"]
     out = rar_runner.redact(args, None)
     assert out == args and out is not args
+
+
+# ---------------------------------------------------------------------------
+# Raw-output sink (verify run log)
+# ---------------------------------------------------------------------------
+
+class ResultFakeRunner:
+    """Returns a pre-built RarResult and records run() calls."""
+
+    def __init__(self, result: rar_runner.RarResult):
+        self.result = result
+        self.calls: list[list[str]] = []
+
+    def run(self, args, **kwargs):
+        self.calls.append(list(args))
+        return self.result
+
+
+def test_list_entries_calls_raw_sink_once_even_on_failure():
+    result = rar_runner.RarResult(
+        cmd=["lt", "-scfr", "bad.rar"], exit_code=13,
+        stdout_raw=b"bad archive", stderr_raw=b"boom")
+    fake = ResultFakeRunner(result)
+    seen: list[rar_runner.RarResult] = []
+
+    with pytest.raises(RuntimeError, match="13"):
+        rar_runner.list_entries(fake, Path("bad.rar"), raw_sink=seen.append)
+
+    assert len(seen) == 1
+    assert seen[0] is result
+
+
+def test_test_archive_calls_raw_sink_once_with_result():
+    result = rar_runner.RarResult(
+        cmd=["t", "-scfr", "a.rar"], exit_code=3,
+        stdout_raw=b"damaged", stderr_raw=b"")
+    fake = ResultFakeRunner(result)
+    seen: list[rar_runner.RarResult] = []
+
+    code = rar_runner.test_archive(fake, Path("a.rar"), raw_sink=seen.append)
+
+    assert code == 3
+    assert len(seen) == 1
+    assert seen[0] is result
+
+
+def test_repair_calls_raw_sink_even_when_it_fails():
+    result = rar_runner.RarResult(
+        cmd=["r", "-y", "a.rar"], exit_code=2,
+        stdout_raw=b"fatal", stderr_raw=b"")
+    fake = ResultFakeRunner(result)
+    seen: list[rar_runner.RarResult] = []
+
+    with pytest.raises(RuntimeError, match="2"):
+        rar_runner.repair(fake, Path("a.rar"), raw_sink=seen.append)
+
+    assert len(seen) == 1
+    assert seen[0] is result
+
+
+def test_raw_sink_exception_does_not_break_operations():
+    def boom(_res):
+        raise RuntimeError("sink exploded")
+
+    ok_test = rar_runner.RarResult(
+        cmd=["t", "-scfr", "a.rar"], exit_code=0,
+        stdout_raw=b"All OK", stderr_raw=b"")
+    assert rar_runner.test_archive(
+        ResultFakeRunner(ok_test), Path("a.rar"), raw_sink=boom) == 0
+
+    listing = rar_runner.RarResult(
+        cmd=["lt", "-scfr", "a.rar"], exit_code=0,
+        stdout_raw=b"         Name: a.txt\n         Type: File\n",
+        stderr_raw=b"")
+    entries = rar_runner.list_entries(
+        ResultFakeRunner(listing), Path("a.rar"), raw_sink=boom)
+    assert [e["Name"] for e in entries] == ["a.txt"]
 
 
 # ---------------------------------------------------------------------------

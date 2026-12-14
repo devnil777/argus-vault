@@ -15,6 +15,8 @@ Exit-code semantics come from :mod:`backuper.errors`; the runner raises,
 
 from __future__ import annotations
 
+import contextlib
+import dataclasses
 import datetime
 import hashlib
 import json
@@ -23,22 +25,23 @@ import sys
 import time
 import traceback
 import uuid
+from collections.abc import Iterable
 from pathlib import Path
 
-from backuper import __version__, archiver, chain, crypto, diffing
+from backuper import __version__, archiver, chain, crypto, diffing, runlog
 from backuper.archiver import CreateSpec
 from backuper.config import (
     CONFIG_NAME,
     RECIPIENT_PRIVATE_NAME,
-    SIGNING_PRIVATE_NAME,
     Config,
     config_from_bytes,
     load_config,
     private_key_path,
+    resolve_allow_shared_files,
     rewrite_config_with_public_keys,
-    signing_public_key_path,
 )
 from backuper.errors import (
+    BackuperError,
     ConfigError,
     EpochError,
     NoOpResult,
@@ -49,12 +52,11 @@ from backuper.errors import (
 from backuper.lock import JobLock
 from backuper.models import (
     ENCRYPTION_DATA,
-    MANIFEST_SIGNATURE_MEMBER,
     Manifest,
     Snapshot,
     ns_to_iso,
 )
-from backuper.progress import ScanProgress, fmt_duration
+from backuper.progress import CounterProgress, ScanProgress, fmt_duration
 from backuper.rar_runner import (
     RarRunner,
     find_rar,
@@ -62,7 +64,7 @@ from backuper.rar_runner import (
     read_service_member,
     winapi_path,
 )
-from backuper.scanner import ScanStats, leaves, scan_source
+from backuper.scanner import ProbeResult, ScanStats, leaves, probe_snapshot, scan_source
 from backuper.verify import print_reports, verify_archive, verify_chain
 
 # ---------------------------------------------------------------------------
@@ -207,17 +209,17 @@ def _pick_full_epoch(job_dir: Path) -> tuple[str, Path]:
     """Timestamp + epoch dir for a new full run.
 
     The epoch dir is derived from the local date; an epoch that already
-    has a full archive refuses a second one (one full per epoch). Name
+    contains ANY archive (a full or a diff-only chain whose full was
+    deleted) refuses a new full (one full run creates the epoch). Name
     collisions bump the timestamp seconds (possibly rolling into the next
     day, which starts a fresh epoch dir).
     """
     ts = _local_ts()
     for _ in range(600):
         epoch_dir = job_dir / ts[:10]
-        # Ignore repair leftovers (fixed./rebuilt.) when detecting an
-        # existing full archive of the epoch.
-        if any(p.name.endswith("_full.rar")
-               for p in chain.epoch_archives(epoch_dir)):
+        # Any archive (full or diff, repair leftovers excluded) blocks a new
+        # full: an epoch is created by exactly one full run.
+        if chain.epoch_archives(epoch_dir):
             raise EpochError(
                 f"epoch {ts[:10]} already exists — delete it to start a new full epoch")
         if not any(
@@ -261,6 +263,7 @@ def _config_summary(cfg: Config) -> list[str]:
         f"  exclude_extensions     : {cfg.exclude_extensions}",
         f"  exclude_dirs           : {cfg.exclude_dirs}",
         f"  lock_check_extensions  : {cfg.lock_check_extensions}",
+        f"  allow_shared_files     : {cfg.allow_shared_files}",
         f"  compression            : {cfg.compression}",
     ]
 
@@ -330,14 +333,9 @@ def _mismatch_warning_for_full(runner: RarRunner, job_dir: Path, cfg: Config) ->
         epoch_dir = chain.latest_epoch(job_dir)
         tip = chain.tip_archive(epoch_dir)
         embedded = chain.load_embedded_config(runner, tip)
-        try:
-            manifest = chain.load_manifest(runner, tip)
-            signing_id = manifest.signing_key_id
-        except EpochError:
-            signing_id = None
     except EpochError:
         return None
-    return chain.config_mismatch_warning(cfg, embedded, embedded_signing_key_id=signing_id)
+    return chain.config_mismatch_warning(cfg, embedded)
 
 
 def _print_warnings(warnings: list[str]) -> None:
@@ -352,12 +350,12 @@ def _print_config_encryption_status(cfg: Config) -> None:
 
 
 def _warn_private_keys_next_to_config(config_path: Path) -> None:
-    """Warn which expected private-key files exist beside a config path.
+    """Warn when the expected private-key file exists beside a config path.
 
-    This only checks file presence. It does not imply the files are included
+    This only checks file presence. It does not imply the file is included
     in an archive or protected by archive encryption.
     """
-    names = (RECIPIENT_PRIVATE_NAME, SIGNING_PRIVATE_NAME)
+    names = (RECIPIENT_PRIVATE_NAME,)
     present = [name for name in names if (Path(config_path).parent / name).is_file()]
     if present:
         print("warning: private key file(s) present next to config.yaml: "
@@ -372,11 +370,12 @@ def _print_manifest_encryption_status(reports: list) -> None:
             print(f"encryption: {report.archive.name}: ON")
 
 
-def _scan_phase(source: Path, cfg: Config) -> tuple[Snapshot, list[str]]:
-    """Scan with live counters and a final stats block.
+def _scan_phase(source: Path, cfg: Config) -> tuple[Snapshot, ScanStats, list[str], float]:
+    """Scan with live counters; return the snapshot, stats, warnings, elapsed.
 
-    The live lines repaint in place on a tty only; the final stats block is
-    unconditional (it is what the run logs keep).
+    The live lines repaint in place on a tty only. The ``scan:`` summary is
+    deliberately NOT printed here: it must come after the probe phase so the
+    file count and byte total reflect probe-reported skips.
     """
     print(f"scanning {source} ...", flush=True)
     stats = ScanStats()
@@ -387,12 +386,24 @@ def _scan_phase(source: Path, cfg: Config) -> tuple[Snapshot, list[str]]:
             source, cfg, stats=stats, progress=scan_progress.report)
     finally:
         scan_progress.finish()
+    elapsed = time.monotonic() - t0
     _print_warnings(scan_warnings)
+    return snapshot, stats, scan_warnings, elapsed
 
+
+def _print_scan_summary(snapshot: Snapshot, stats: ScanStats, elapsed: float) -> None:
+    """Print the final ``scan:`` block (call AFTER the probe phase).
+
+    Stat-failure entries are recorded with ``sz=0``/``mt_ns=0`` by the
+    scanner; probe-skipped entries keep their real values and are summarized
+    by the probe phase, so only the stat failures are listed here.
+    """
     skipped = sum(1 for e in snapshot.files if e.skipped)
+    stat_skipped = sum(
+        1 for e in snapshot.files if e.skipped and e.sz == 0 and e.mt_ns == 0)
     print(f"scan: {len(snapshot.files) - skipped} files, "
           f"{_human_size(stats.bytes)} in {stats.dirs} dirs "
-          f"({stats.empty_dirs} empty) in {fmt_duration(time.monotonic() - t0)}",
+          f"({stats.empty_dirs} empty) in {fmt_duration(elapsed)}",
           flush=True)
     if stats.files_excluded or stats.dirs_excluded or stats.links_skipped:
         parts = []
@@ -403,10 +414,68 @@ def _scan_phase(source: Path, cfg: Config) -> tuple[Snapshot, list[str]]:
         if stats.links_skipped:
             parts.append(f"{stats.links_skipped} junctions/symlinks")
         print("  excluded: " + ", ".join(parts))
-    if skipped:
-        print(f"  skipped: {skipped} locked/unreadable files "
+    if stat_skipped:
+        print(f"  skipped: {stat_skipped} unreadable files "
               f"(details in warnings above)")
-    return snapshot, scan_warnings
+
+
+def _probe_phase(snapshot: Snapshot, source: Path, candidates: Iterable[str],
+                 *, tolerate_shared: bool,
+                 stats: ScanStats | None = None,
+                 label: str = "probing") -> tuple[ProbeResult, float]:
+    """Probe ``candidates`` for RAR-compatible sharing with live progress.
+
+    Returns the result and the elapsed seconds; the caller prints the
+    one-line summary via :func:`_print_probe_summary` AFTER the scan summary,
+    so the run log reads ``scan:`` then ``probe:``.
+    """
+    candidates = list(candidates)
+    if not candidates:
+        return ProbeResult(), 0.0
+    progress = CounterProgress(f"  {label}", total=len(candidates))
+    t0 = time.monotonic()
+    try:
+        result = probe_snapshot(
+            snapshot, source, candidates,
+            tolerate_shared=tolerate_shared,
+            progress=progress.step, stats=stats)
+    finally:
+        progress.finish()
+    return result, time.monotonic() - t0
+
+
+def _print_probe_summary(result: ProbeResult, elapsed: float) -> None:
+    """Permanent probe line (always printed, also when redirected)."""
+    if not result.checked:
+        return
+    print(f"probe: {result.checked} checked, "
+          f"{result.skipped} shared/locked (skipped) in {fmt_duration(elapsed)}",
+          flush=True)
+    _print_warnings(result.warnings)
+
+
+def _full_probe_candidates(snapshot: Snapshot, exts: frozenset[str]) -> list[str]:
+    """Full-run candidates: every readable file with a configured extension."""
+    return [
+        e.fn for e in snapshot.files
+        if not e.skipped and os.path.splitext(e.fn)[1].lower() in exts
+    ]
+
+
+def _diff_probe_candidates(delta: diffing.DiffResult, *, allow_shared: bool,
+                           exts: frozenset[str]) -> list[str]:
+    """Diff-run candidates.
+
+    With ``allow_shared`` (the feature enabled) every added file is probed so
+    a shared one is skipped instead of failing the RAR run. Otherwise only
+    the configured lock-check extensions are probed, as before.
+    """
+    if allow_shared:
+        return list(delta.added)
+    return [
+        fn for fn in delta.added
+        if os.path.splitext(fn)[1].lower() in exts
+    ]
 
 
 def _print_diff_stats(delta: diffing.DiffResult, snapshot: Snapshot) -> None:
@@ -445,9 +514,17 @@ exclude_extensions: [".tmp"]
 # backslashes stay literal, e.g. 'C:\\Data\\Cache' or '\\\\server\\share\\cache'.
 exclude_dirs: []
 
-# File extensions probed for read-locks before archiving; locked files are
-# recorded as "skipped" and retried by the next diff.
+# File extensions probed for locks before archiving; locked/shared files are
+# recorded as "skipped" and retried by the next diff. The probe is
+# RAR-compatible (a process holding the file open for writing counts).
 lock_check_extensions: []
+
+# diff only, optional (default: false). true = tolerate files another
+# process holds open: skip them instead of failing the diff (RAR would
+# otherwise exit with code 6). false = fail as before. Unset = inherit the
+# value embedded in the archive config, then false. Overridable per run:
+# --allow-shared-files / --no-allow-shared-files.
+# allow_shared_files: true
 
 # RAR compression level, 0 (store) .. 5 (best). Default: 3.
 compression: 3
@@ -501,10 +578,9 @@ def cmd_init(job_dir: Path, source: str | None, *, generate_keys: bool = False) 
 _KEYGEN_WARNING = (
     "WARNING: encrypted archives are only restorable while "
     f"'{RECIPIENT_PRIVATE_NAME}' exists next to config.yaml. Keep a backed-up "
-    "copy of BOTH private key files (recipient_private.pem, "
-    "signing_private.pem) in a safe place OUTSIDE this job directory -- "
-    "losing recipient_private.pem means losing access to every archive "
-    "encrypted for this job."
+    f"copy of {RECIPIENT_PRIVATE_NAME} in a safe place OUTSIDE this job "
+    "directory -- losing it means losing access to every archive encrypted "
+    "for this job."
 )
 
 
@@ -514,55 +590,45 @@ def _fingerprint(pem: bytes) -> str:
     return ":".join(digest[i:i + 2] for i in range(0, len(digest), 2))
 
 
-def generate_job_keys(config_path: Path, *, force: bool = False) -> tuple[str, str]:
+def generate_job_keys(config_path: Path, *, force: bool = False) -> str:
     """The shared keygen flow of ``backuper keygen`` and ``init --generate-keys``.
 
-    Generates BOTH keypairs, writes ``recipient_private.pem`` and
-    ``signing_private.pem`` next to ``config.yaml`` (refusing to overwrite
-    existing files unless ``force``) and rewrites the config adding the two
-    public PEMs (also refuses to REPLACE different existing public keys
-    without ``force``). Prints key ids + fingerprints to stdout and the
+    Generates the RSA recipient keypair, writes ``recipient_private.pem``
+    next to ``config.yaml`` (refusing to overwrite an existing file unless
+    ``force``) and rewrites the config adding the public PEM (also refuses
+    to REPLACE a different existing public key without ``force``). Legacy
+    ``signing_private.pem`` / ``signing_public.pem`` files are never
+    touched. Prints the key id + fingerprint to stdout and the
     lose-your-keys warning to stderr.
 
-    NEVER prints or logs private key material. Returns the two key ids.
+    NEVER prints or logs private key material. Returns the key id.
     """
     config_path = Path(config_path)
     if not config_path.is_file():
         raise ConfigError(f"config file not found: {config_path}")
 
-    # RSA-3072 generation dominates; Ed25519 is instant.
     recipient_priv, recipient_pub, recipient_id = crypto.generate_recipient_keypair()
-    signing_priv, signing_pub, signing_id = crypto.generate_signing_keypair()
 
-    priv_paths = (
-        private_key_path(config_path, "recipient"),
-        private_key_path(config_path, "signing"),
-    )
-    existing = [p for p in priv_paths if p.exists()]
-    if existing and not force:
+    priv_path = private_key_path(config_path, "recipient")
+    if priv_path.exists() and not force:
         raise ConfigError(
-            "refusing to overwrite existing private key file(s): "
-            + ", ".join(p.name for p in existing)
-            + " (use --force)")
+            f"refusing to overwrite existing private key file: {priv_path.name} "
+            f"(use --force)")
 
-    rewrite_config_with_public_keys(
-        config_path, recipient_pub, signing_pub, force=force)
-    for path, pem in zip(priv_paths, (recipient_priv, signing_priv), strict=True):
-        try:
-            path.write_bytes(pem)
-        except OSError as exc:
-            raise PreflightError(f"cannot write private key file {path}: {exc}") from exc
+    rewrite_config_with_public_keys(config_path, recipient_pub, force=force)
+    try:
+        priv_path.write_bytes(recipient_priv)
+    except OSError as exc:
+        raise PreflightError(f"cannot write private key file {priv_path}: {exc}") from exc
 
     print(f"recipient key: id {recipient_id}  fingerprint {_fingerprint(recipient_pub)}")
-    print(f"signing   key: id {signing_id}  fingerprint {_fingerprint(signing_pub)}")
-    print(f"private key files written next to {config_path.parent}: "
-          f"{priv_paths[0].name}, {priv_paths[1].name}")
+    print(f"private key file written next to {config_path.parent}: {priv_path.name}")
     print(_KEYGEN_WARNING, file=sys.stderr)
-    return recipient_id, signing_id
+    return recipient_id
 
 
 def cmd_keygen(job_dir: Path, *, force: bool = False) -> int:
-    """Generate both keypairs for a job dir and install them (config + files)."""
+    """Generate the recipient keypair for a job dir and install it (config + file)."""
     job_dir = _abs_dir(job_dir)
     generate_job_keys(job_dir / CONFIG_NAME, force=force)
     print(f"next: run: backuper full {job_dir}")
@@ -598,17 +664,19 @@ def extract_archive_password(
 ) -> bytes:
     """Unwrap the archive password of an encrypted archive.
 
-    Reads the UNENCRYPTED ``.backup/manifest.json`` member (plus the
-    detached ``.backup/manifest.json.sig``), verifies the manifest
-    signature against the signing key pinned in the job config, unwraps
-    the DEK with the recipient private key and returns the exact password
-    bytes handed to RAR (``password_for_rar(dek)``: 64 lowercase hex
-    characters). Errors raise :class:`BackuperError` subclasses; the
-    password itself is never part of any message.
+    Reads the UNENCRYPTED ``.backup/manifest.json`` member, unwraps the DEK
+    with the recipient private key and returns the exact password bytes
+    handed to RAR (``password_for_rar(dek)``: 64 lowercase hex characters).
+    Errors raise :class:`BackuperError` subclasses; the password itself is
+    never part of any message.
 
-    ``keys_dir`` overrides where config.yaml + the private PEMs live;
+    ``keys_dir`` overrides where config.yaml + the private PEM live;
     default: walk up from the archive's directory until a config.yaml is
-    found. Private key files are only read here, never logged.
+    found. When an explicit ``recipient_private_key_path`` is given, no
+    config.yaml is required at all: an existing one (discovered or given via
+    ``keys_dir``) only supplies the recipient key id used to pick the
+    wrapped key, otherwise ``wrapped_keys[0]`` is tried. Private key files
+    are only read here, never logged.
     """
     archive_path = Path(archive_path)
 
@@ -627,37 +695,35 @@ def extract_archive_password(
         raise ConfigError(
             f"{archive_path} is not encrypted (manifest carries no encryption envelope)")
 
-    # Where config.yaml + the private PEMs live: explicit dir or walk-up.
+    # Where config.yaml + the private PEM live: explicit dir or walk-up.
+    job_dir: Path | None
     if keys_dir is not None:
         job_dir = Path(keys_dir)
         if not (job_dir / CONFIG_NAME).is_file():
             raise ConfigError(f"config file not found: {job_dir / CONFIG_NAME}")
     else:
-        job_dir = _find_job_dir_for_archive(archive_path)
+        try:
+            job_dir = _find_job_dir_for_archive(archive_path)
+        except ConfigError:
+            # An explicit private key makes config.yaml optional.
+            if recipient_private_key_path is None:
+                raise ConfigError(
+                    f"cannot find a config.yaml for {archive_path}; pass "
+                    f"--recipient-private-key (and optionally --keys-dir) to "
+                    f"decrypt it") from None
+            job_dir = None
 
-    cfg = load_config(job_dir / CONFIG_NAME)
-    if cfg.recipient_public_pem is None or cfg.signing_public_pem is None:
-        raise ConfigError(
-            f"config file {job_dir / CONFIG_NAME} has no encryption keys configured")
-
-    try:
-        raw_sig = read_service_member(runner, archive_path, MANIFEST_SIGNATURE_MEMBER)
-    except RuntimeError as exc:
-        raise RarError(f"cannot read {MANIFEST_SIGNATURE_MEMBER} from {archive_path}: {exc}") from exc
-    try:
-        sig = crypto.Signature.from_json(json.loads(raw_sig.decode("utf-8")))
-    except (ValueError, UnicodeDecodeError) as exc:
-        raise ConfigError(f"manifest signature of {archive_path} is invalid: {exc}") from exc
-    try:
-        crypto.verify_bytes(cfg.signing_public_pem.encode("utf-8"), raw_manifest, sig)
-    except crypto.SignatureError as exc:
-        raise VerificationError(f"manifest signature verification failed: {exc}") from exc
+    recipient_key_id: str | None = None
+    if job_dir is not None:
+        cfg = load_config(job_dir / CONFIG_NAME)
+        recipient_key_id = cfg.recipient_key_id
 
     wrapped_json = None
-    for item in manifest.wrapped_keys or []:
-        if item.get("recipient_key_id") == cfg.recipient_key_id:
-            wrapped_json = item
-            break
+    if recipient_key_id is not None:
+        for item in manifest.wrapped_keys or []:
+            if item.get("recipient_key_id") == recipient_key_id:
+                wrapped_json = item
+                break
     if wrapped_json is None and manifest.wrapped_keys:
         wrapped_json = manifest.wrapped_keys[0]
     if wrapped_json is None:
@@ -669,12 +735,12 @@ def extract_archive_password(
 
     if recipient_private_key_path is not None:
         priv_path = Path(recipient_private_key_path)
-    elif keys_dir is None:
+    elif job_dir is not None:
+        priv_path = private_key_path(job_dir / CONFIG_NAME, "recipient")
+    else:  # defensive: the branch above already required an explicit key
         raise ConfigError(
             f"recipient private key is required to decrypt the encrypted archive "
             f"{archive_path} (pass --recipient-private-key)")
-    else:
-        priv_path = private_key_path(job_dir / CONFIG_NAME, "recipient")
     try:
         priv_pem = priv_path.read_bytes()
     except OSError as exc:
@@ -711,58 +777,11 @@ def cmd_password(
 
 
 # ---------------------------------------------------------------------------
-# full / diff encryption support
-# ---------------------------------------------------------------------------
-
-def _read_signing_private_pem(config_path: Path, expected_key_id: str | None,
-                              signing_private_key_path: str | None = None) -> bytes:
-    """Read the Ed25519 manifest-signing private key next to a job config.
-
-    Called by :func:`cmd_full` / :func:`cmd_diff` only when archive
-    encryption is enabled. Raises :class:`ConfigError` (exit 5) when the
-    file is missing, unreadable, not an Ed25519 key, or does not match the
-    signing public key ``expected_key_id`` configured alongside it -- a
-    mismatch here would produce archives whose manifest signature the job
-    config can never verify. The key material itself is NEVER part of any
-    message or log; only its absence/type mismatch is reported.
-    """
-    if signing_private_key_path is not None:
-        key_path = Path(signing_private_key_path)
-    else:
-        key_path = private_key_path(config_path, "signing")
-    try:
-        pem = key_path.read_bytes()
-    except FileNotFoundError as exc:
-        raise ConfigError(
-            f"archive encryption is enabled but the signing private key file "
-            f"is missing: {key_path} (restore it from your key backup)") from exc
-    except OSError as exc:
-        raise ConfigError(
-            f"cannot read the signing private key file {key_path}: {exc}") from exc
-    try:
-        key = crypto.load_private_pem(pem)
-    except crypto.CryptoError as exc:
-        raise ConfigError(
-            f"{key_path} is not a usable Ed25519 signing key ({exc})") from exc
-    try:
-        key_id = crypto.key_id_for_public(key.public_key())
-    except crypto.CryptoError as exc:  # defensive: Ed25519 always exposes it
-        raise ConfigError(
-            f"{key_path} is not a usable Ed25519 signing key ({exc})") from exc
-    if expected_key_id is not None and key_id != expected_key_id:
-        raise ConfigError(
-            f"{key_path} does not match the signing public key in "
-            f"{config_path} (ids {key_id} != {expected_key_id})")
-    return pem
-
-
-# ---------------------------------------------------------------------------
 # full
 # ---------------------------------------------------------------------------
 
 def cmd_full(job_dir: Path, rar_path: str | None, *, progress: bool = True,
-             dry_run: bool = False,
-             signing_private_key_path: str | None = None) -> int:
+             dry_run: bool = False) -> int:
     """Start a new epoch: scan the configured source and store a full archive."""
     job_dir = _abs_dir(job_dir)
     runner, rar_v = _resolve_runner(rar_path)
@@ -783,7 +802,13 @@ def cmd_full(job_dir: Path, rar_path: str | None, *, progress: bool = True,
         print(warning, file=sys.stderr)
 
     if dry_run:
-        snapshot, _warnings = _scan_phase(cfg.source, cfg)
+        snapshot, stats, _warnings, scan_elapsed = _scan_phase(cfg.source, cfg)
+        probe_result, probe_elapsed = _probe_phase(
+            snapshot, cfg.source,
+            _full_probe_candidates(snapshot, frozenset(cfg.lock_check_extensions)),
+            tolerate_shared=True, stats=stats)
+        _print_scan_summary(snapshot, stats, scan_elapsed)
+        _print_probe_summary(probe_result, probe_elapsed)
         skipped = sum(1 for e in snapshot.files if e.skipped)
         print(f"dry run: would archive {len(snapshot.files) - skipped} files "
               f"into a new full archive; nothing was written")
@@ -802,7 +827,16 @@ def cmd_full(job_dir: Path, rar_path: str | None, *, progress: bool = True,
         warnings: list[str] = []
         try:
             started_utc = ns_to_iso(time.time_ns())
-            snapshot, warnings = _scan_phase(cfg.source, cfg)
+            snapshot, stats, warnings, scan_elapsed = _scan_phase(cfg.source, cfg)
+
+            stage = "probe"
+            probe_result, probe_elapsed = _probe_phase(
+                snapshot, cfg.source,
+                _full_probe_candidates(snapshot, frozenset(cfg.lock_check_extensions)),
+                tolerate_shared=True, stats=stats)
+            warnings += probe_result.warnings
+            _print_scan_summary(snapshot, stats, scan_elapsed)
+            _print_probe_summary(probe_result, probe_elapsed)
 
             stage = "manifest"
             skipped = sum(1 for e in snapshot.files if e.skipped)
@@ -830,20 +864,18 @@ def cmd_full(job_dir: Path, rar_path: str | None, *, progress: bool = True,
                     "files": len(files_to_add),
                     "empty_dirs": len(empty_dirs_to_add),
                     "skipped": skipped,
+                    "shared_files": probe_result.shared,
                     "bytes": sum(e.sz for e in snapshot.files if not e.skipped),
                     "deleted_files": 0,
                     "deleted_dirs": 0,
                     "added_empty_dirs": 0,
                 },
             )
-            # Per-archive encryption: a fresh random DEK per archive, the
-            # signing private key read from disk here (NEVER from the config,
-            # never logged); both secret fields are None for a legacy job.
+            # Per-archive encryption: a fresh random DEK per archive, wrapped
+            # to the recipient public key from the operative config; None
+            # for an unencrypted job.
             dek: bytes | None = None
-            signing_pem: bytes | None = None
             if cfg.encryption_enabled:
-                signing_pem = _read_signing_private_pem(
-                    cfg.path, cfg.signing_key_id, signing_private_key_path)
                 dek = crypto.generate_archive_password()
             spec = CreateSpec(
                 epoch_dir=epoch_dir,
@@ -859,7 +891,6 @@ def cmd_full(job_dir: Path, rar_path: str | None, *, progress: bool = True,
                 warnings=warnings,
                 config=cfg,
                 dek=dek,
-                signing_private_pem=signing_pem,
             )
 
             stage = "archive creation"
@@ -869,6 +900,11 @@ def cmd_full(job_dir: Path, rar_path: str | None, *, progress: bool = True,
                               "interrupted by user", warnings, cfg, None)
             return 2
         except (RarError, VerificationError) as exc:
+            _write_failed_log(job_dir, epoch_dir, ts, "full", stage,
+                              str(exc), warnings, cfg, exc)
+            raise
+        except PreflightError as exc:
+            # e.g. a strict probe failure: the file cannot be inspected.
             _write_failed_log(job_dir, epoch_dir, ts, "full", stage,
                               str(exc), warnings, cfg, exc)
             raise
@@ -891,52 +927,99 @@ def cmd_full(job_dir: Path, rar_path: str | None, *, progress: bool = True,
 # diff base resolution (shared by dry-run and the real run)
 # ---------------------------------------------------------------------------
 
+def _resolve_epoch_keys(
+    tip: Path,
+    manifest: Manifest,
+    operative: Config,
+    job_cfg: Config | None,
+    job_cfg_path: Path,
+) -> None:
+    """STRICT epoch/key consistency gate before a diff may be appended.
+
+    Appending a diff re-uses the epoch's embedded config, so the recipient
+    key that protects the epoch must be confirmed by the job's own
+    ``config.yaml``. Any mismatch stops the diff (EpochError, exit 5) rather
+    than producing an archive that cannot be restored consistently.
+    """
+    arch_id = operative.recipient_key_id
+    job_id = job_cfg.recipient_key_id if job_cfg is not None else None
+
+    if manifest.encryption == ENCRYPTION_DATA:
+        if job_cfg is None:
+            raise EpochError(
+                f"epoch tip {tip.name} is encrypted but the job's config.yaml "
+                f"({job_cfg_path}) is missing or unreadable; it is required to "
+                f"confirm the recipient key before appending a diff "
+                f"(restore config.yaml and the original public key)")
+        if job_id is None:
+            raise EpochError(
+                f"epoch tip {tip.name} is encrypted but the job config "
+                f"{job_cfg_path} enables no encryption (no recipient public key); "
+                f"restore the recipient public key in the job config")
+        if arch_id is None:
+            raise EpochError(
+                f"manifest of {tip.name} claims an encryption envelope but the "
+                f"embedded config enables no encryption; the epoch metadata is "
+                f"inconsistent, start a new full epoch")
+        if job_id != arch_id:
+            raise EpochError(
+                f"recipient key mismatch: the embedded config of {tip.name} was "
+                f"encrypted for key {arch_id} but the job config {job_cfg_path} "
+                f"pins key {job_id}; restore the original public key or start a "
+                f"new full epoch")
+        wrapped_ids = {
+            str(item.get("recipient_key_id"))
+            for item in (manifest.wrapped_keys or [])
+            if isinstance(item, dict) and item.get("recipient_key_id") is not None
+        }
+        if arch_id not in wrapped_ids:
+            raise EpochError(
+                f"manifest of {tip.name} carries no wrapped key for recipient "
+                f"key {arch_id}; the archive cannot be unlocked with this job "
+                f"config")
+        return
+
+    if job_cfg is not None and job_id is not None:
+        raise EpochError(
+            f"epoch tip {tip.name} is unencrypted but the job config "
+            f"{job_cfg_path} enables encryption (key {job_id}); restore the "
+            f"unencrypted job config or start a new full epoch")
+
+
 def _prepare_diff_base(job_dir: Path, epoch: str | None, runner: RarRunner,
                       job_cfg: Config | None, *, sweep: bool = False):
     '''Resolve epoch/full/tip/base/operative config for one diff run.
 
     sweep=True runs the startup sweep inside the caller's lock context
     BEFORE tip selection, so repair leftovers cannot become the tip.
+
+    A missing epoch full archive is NOT an error: the diff chain continues
+    from the tip (warned on stderr; restoring the epoch requires the full).
+    The returned ``full`` is therefore None in a full-less epoch.
     '''
     job_cfg_path = job_dir / CONFIG_NAME
     epoch_dir = chain.resolve_epoch(job_dir, epoch)
     if sweep:
         _sweep_tmp_files(job_dir, epoch_dir)
-    full = chain.epoch_full(epoch_dir)
+    full = chain.epoch_full_or_none(epoch_dir)
     tip = chain.tip_archive(epoch_dir)
-    # Trust gate (see cmd_diff): job config pins the signing key for encrypted jobs.
-    if job_cfg is not None and job_cfg.encryption_enabled:
-        base = chain.check_base_archive(
-            runner, tip,
-            trusted_signing_pem=job_cfg.signing_public_pem.encode("utf-8"),
-            require_signature=True)
-    else:
-        base = chain.check_base_archive(runner, tip)
+    base = chain.check_base_archive(runner, tip)
+    if full is None:
+        print(f"warning: epoch {epoch_dir.name} has no full archive; the diff chain "
+              f"continues from {tip.name} (restoring this epoch requires its full "
+              f"archive)", file=sys.stderr)
+    for note in base.notes:
+        print(f"warning: {note}", file=sys.stderr)
     if job_cfg is not None:
-        warning = chain.config_mismatch_warning(
-            job_cfg, base.config_bytes,
-            embedded_signing_key_id=getattr(base.manifest, "signing_key_id", None))
+        warning = chain.config_mismatch_warning(job_cfg, base.config_bytes)
         if warning:
             print(warning, file=sys.stderr)
     try:
         operative = config_from_bytes(base.config_bytes)
     except ConfigError as exc:
         raise EpochError(f"embedded config of {tip.name} is invalid: {exc}") from exc
-    # New format: signing key travels via the external file / job config.
-    if operative.signing_public_pem is None:
-        if job_cfg is not None and job_cfg.signing_public_pem is not None:
-            operative.signing_public_pem = job_cfg.signing_public_pem
-            if operative.signing_key_id is None:
-                operative.signing_key_id = job_cfg.signing_key_id
-        else:
-            sp = signing_public_key_path(job_cfg_path if job_cfg is not None else job_dir / CONFIG_NAME)
-            if sp.is_file():
-                try:
-                    operative.signing_public_pem = sp.read_text(encoding="utf-8").strip()
-                except OSError:
-                    pass
-    if operative.signing_key_id is None and getattr(base.manifest, "signing_key_id", None) is not None:
-        operative.signing_key_id = getattr(base.manifest, "signing_key_id", None)
+    # Strict gate: runs before any scanning/archiving and also under --dry-run.
+    _resolve_epoch_keys(tip, base.manifest, operative, job_cfg, job_cfg_path)
     _print_config_encryption_status(operative)
     if not base.manifest.sources:
         raise EpochError(f"manifest of {tip.name} lists no sources")
@@ -956,7 +1039,7 @@ def cmd_diff(
     *,
     progress: bool = True,
     dry_run: bool = False,
-    signing_private_key_path: str | None = None,
+    allow_shared_files: bool | None = None,
 ) -> int:
     """Append a diff archive to the tip of the chosen (or latest) epoch."""
     job_dir = _abs_dir(job_dir)
@@ -981,8 +1064,21 @@ def cmd_diff(
     if dry_run:
         epoch_dir, full, tip, base, operative, source = _prepare_diff_base(
             job_dir, epoch, runner, job_cfg, sweep=False)
-        snapshot, _warnings = _scan_phase(source, operative)
+        snapshot, stats, _warnings, scan_elapsed = _scan_phase(source, operative)
         delta = diffing.compute_diff(base.snapshot, snapshot)
+        allow_shared = resolve_allow_shared_files(
+            allow_shared_files, job_cfg, operative)
+        probe_result, probe_elapsed = _probe_phase(
+            snapshot, source,
+            _diff_probe_candidates(
+                delta, allow_shared=allow_shared,
+                exts=frozenset(operative.lock_check_extensions)),
+            tolerate_shared=not allow_shared, stats=stats)
+        fmap = snapshot.file_map()
+        delta = dataclasses.replace(
+            delta, added=[fn for fn in delta.added if not fmap[fn].skipped])
+        _print_scan_summary(snapshot, stats, scan_elapsed)
+        _print_probe_summary(probe_result, probe_elapsed)
         if delta.is_no_op:
             print("dry run: no changes detected — no diff archive would be created")
         else:
@@ -1001,10 +1097,26 @@ def cmd_diff(
         warnings: list[str] = []
         try:
             started_utc = ns_to_iso(time.time_ns())
-            snapshot, warnings = _scan_phase(source, operative)
+            snapshot, stats, warnings, scan_elapsed = _scan_phase(source, operative)
 
             stage = "diff"
             delta = diffing.compute_diff(base.snapshot, snapshot)
+            allow_shared = resolve_allow_shared_files(
+                allow_shared_files, job_cfg, operative)
+            stage = "probe"
+            probe_result, probe_elapsed = _probe_phase(
+                snapshot, source,
+                _diff_probe_candidates(
+                    delta, allow_shared=allow_shared,
+                    exts=frozenset(operative.lock_check_extensions)),
+                tolerate_shared=not allow_shared, stats=stats)
+            warnings += probe_result.warnings
+            fmap = snapshot.file_map()
+            delta = dataclasses.replace(
+                delta, added=[fn for fn in delta.added if not fmap[fn].skipped])
+            stage = "diff"
+            _print_scan_summary(snapshot, stats, scan_elapsed)
+            _print_probe_summary(probe_result, probe_elapsed)
             if delta.is_no_op:
                 _write_nothing_log(epoch_dir, ts, rar_v, source, tip, warnings)
                 raise NoOpResult(
@@ -1016,7 +1128,6 @@ def cmd_diff(
             skipped = sum(1 for e in snapshot.files if e.skipped)
             files_to_add = list(delta.added)
             empty_dirs_to_add = leaves(delta.added_empty_dirs)
-            fmap = snapshot.file_map()
             manifest = Manifest(
                 manifest_id=str(uuid.uuid4()),
                 filename=f"{ts}_diff.rar",
@@ -1027,7 +1138,7 @@ def cmd_diff(
                 script_version=__version__,
                 rar_version=rar_v,
                 sources=[str(source)],
-                base_full=full.name,
+                base_full=full.name if full is not None else base.manifest.base_full,
                 previous_manifest_id=base.manifest.manifest_id,
                 previous_filename=tip.name,
                 excludes={
@@ -1039,6 +1150,7 @@ def cmd_diff(
                     "files": len(files_to_add),
                     "empty_dirs": len(empty_dirs_to_add),
                     "skipped": skipped,
+                    "shared_files": probe_result.shared,
                     "bytes": sum(fmap[fn].sz for fn in files_to_add),
                     "deleted_files": len(delta.deleted_files),
                     "deleted_dirs": len(delta.deleted_dirs),
@@ -1046,15 +1158,10 @@ def cmd_diff(
                 },
             )
             # Same per-archive encryption as full, driven by the OPERATIVE
-            # (embedded) config. The key files live next to the job config
-            # dir (config.py's rule); when the job dir has no config.yaml
-            # at all, an encryption-enabled operative cannot be signed and
-            # the read helper reports exactly that.
+            # (embedded) config. The strict epoch gate above guarantees the
+            # job config confirms the same recipient key.
             dek: bytes | None = None
-            signing_pem: bytes | None = None
             if operative.encryption_enabled:
-                signing_pem = _read_signing_private_pem(
-                    job_cfg_path, operative.signing_key_id, signing_private_key_path)
                 dek = crypto.generate_archive_password()
             spec = CreateSpec(
                 epoch_dir=epoch_dir,
@@ -1073,7 +1180,6 @@ def cmd_diff(
                 warnings=warnings,
                 config=operative,
                 dek=dek,
-                signing_private_pem=signing_pem,
             )
 
             stage = "archive creation"
@@ -1085,6 +1191,11 @@ def cmd_diff(
                               "interrupted by user", warnings, operative, None)
             return 2
         except (RarError, VerificationError) as exc:
+            _write_failed_log(job_dir, epoch_dir, ts, "diff", stage,
+                              str(exc), warnings, operative, exc)
+            raise
+        except PreflightError as exc:
+            # e.g. a strict probe failure: the file cannot be inspected.
             _write_failed_log(job_dir, epoch_dir, ts, "diff", stage,
                               str(exc), warnings, operative, exc)
             raise
@@ -1146,6 +1257,44 @@ def _write_nothing_log(
 # verify
 # ---------------------------------------------------------------------------
 
+def _verify_run_log_header(
+    *,
+    epoch_dir: Path,
+    job_dir: Path,
+    mode: str,
+    chain_mode: bool,
+    fix: bool,
+    accept_new_hash: bool,
+    check: str | None,
+) -> str:
+    """Plain-text header written at the top of every verify run log."""
+    now_local = datetime.datetime.now()
+    now_utc = datetime.datetime.now(datetime.UTC)
+    command = ["verify"]
+    if check is not None:
+        command += ["--check", check]
+    if chain_mode:
+        command.append("--chain")
+    if fix:
+        command.append("--fix")
+    if accept_new_hash:
+        command.append("--accept-new-hash")
+    lines = [
+        "backuper verify run log",
+        f"started_local: {now_local.strftime('%Y-%m-%d %H:%M:%S')}",
+        f"started_utc: {now_utc.strftime('%Y-%m-%d %H:%M:%SZ')}",
+        f"backuper: {__version__}",
+        f"mode: {mode}",
+        f"scope: {'chain' if chain_mode else 'tip'}",
+        f"job_dir: {job_dir}",
+        f"epoch_dir: {epoch_dir}",
+        f"command: {' '.join(command)}",
+        "=" * 64,
+        "",
+    ]
+    return "\n".join(lines)
+
+
 def cmd_verify(
     job_dir: Path,
     epoch: str | None,
@@ -1155,76 +1304,157 @@ def cmd_verify(
     accept_new_hash: bool = False,
     rar_path: str | None,
     recipient_private_key_path: str | None = None,
+    check: str | None = None,
 ) -> int:
     """Verify the epoch tip (or the whole chain with linkage checks)."""
+    mode = check or "all"
+    if mode not in ("all", "sha256", "rar", "chain"):
+        raise ConfigError(
+            f"unknown verify check mode {mode!r} (choose sha256, rar or chain)")
+    if fix and mode in ("sha256", "chain"):
+        raise ConfigError(
+            "--fix requires the rar check (--check rar or the default mode)")
+    if accept_new_hash and mode in ("rar", "chain"):
+        raise ConfigError(
+            "--accept-new-hash requires a sha256 check "
+            "(--check sha256 or the default mode)")
+    if mode == "chain":
+        chain_mode = True
+
     job_dir = _abs_dir(job_dir)
-    runner, _ = _resolve_runner(rar_path)
     if not job_dir.is_dir():
         raise PreflightError(f"job directory not found: {job_dir}")
     epoch_dir = chain.resolve_epoch(job_dir, epoch)
 
-    # Encrypted-archive wiring (unencrypted jobs verify exactly as before):
-    # the trusted signing PUBLIC key comes from the job config and the
-    # recipient PRIVATE key is read from recipient_private.pem next to it
-    # (its bytes go nowhere except into the in-process unlock call).
-    trusted_signing_pem: bytes | None = None
-    recipient_private_pem: bytes | None = None
-    recipient_key_id: str | None = None
-    config_path = job_dir / CONFIG_NAME
-    _warn_private_keys_next_to_config(config_path)
-    if config_path.is_file():
+    header = _verify_run_log_header(
+        epoch_dir=epoch_dir, job_dir=job_dir, mode=mode,
+        chain_mode=chain_mode, fix=fix,
+        accept_new_hash=accept_new_hash, check=check)
+    log = runlog.open_run_log(epoch_dir, job_dir, header)  # warn-only, never fatal
+    start = time.monotonic()
+    exit_code: int | None = 0
+
+    with contextlib.ExitStack() as stack:
+        def _finish_log() -> None:
+            if log is not None:
+                log.finish(exit_code=exit_code,
+                           elapsed_s=time.monotonic() - start)
+                log.close()
+
+        stack.callback(_finish_log)
+        stack.enter_context(runlog.tee(log))
         try:
-            cfg = load_config(config_path)
-        except ConfigError as exc:
-            print(f"warning: job config is unreadable ({exc}); encrypted "
-                  f"archives cannot be unlocked without it", file=sys.stderr)
-        else:
-            if cfg.encryption_enabled and cfg.signing_public_pem is not None:
-                trusted_signing_pem = cfg.signing_public_pem.encode("utf-8")
-                recipient_key_id = cfg.recipient_key_id
-                if recipient_private_key_path is not None:
-                    priv_path = Path(recipient_private_key_path)
+            # sha256-only single-archive runs need no Rar.exe at all; every
+            # chain verification reads manifests, so it always needs one.
+            needs_rar = not (mode == "sha256" and not chain_mode)
+            rar_runner_obj: RarRunner | None
+            if needs_rar:
+                rar_runner_obj, version = _resolve_runner(rar_path)
+                print(f"rar: {version} "
+                      f"({getattr(rar_runner_obj, 'rar_path', '?')})")
+            else:
+                rar_runner_obj, version = None, "n/a"
+
+            # Encrypted-archive wiring (unencrypted jobs verify exactly as
+            # before): the recipient PRIVATE key is read from the explicit
+            # flag, or from recipient_private.pem next to config.yaml when the
+            # job config enables encryption (its bytes go nowhere except into
+            # the in-process unlock call). Its key id comes from the job
+            # config when readable. Hash-only and linkage-only modes need no
+            # keys at all; per-archive verification reports the missing key
+            # for encrypted archives when none is available.
+            recipient_private_pem: bytes | None = None
+            recipient_key_id: str | None = None
+            config_path = job_dir / CONFIG_NAME
+            if mode != "sha256":
+                _warn_private_keys_next_to_config(config_path)
+                cfg: Config | None = None
+                if config_path.is_file():
+                    try:
+                        cfg = load_config(config_path)
+                    except ConfigError as exc:
+                        print(f"warning: job config is unreadable ({exc}); encrypted "
+                              f"archives cannot be unlocked without it",
+                              file=sys.stderr)
+                    else:
+                        recipient_key_id = cfg.recipient_key_id
+                if mode in ("all", "rar"):
+                    priv_path: Path | None = None
+                    if recipient_private_key_path is not None:
+                        priv_path = Path(recipient_private_key_path)
+                    elif cfg is not None and cfg.encryption_enabled:
+                        candidate = private_key_path(config_path, "recipient")
+                        if candidate.is_file():
+                            priv_path = candidate
+                    if priv_path is not None:
+                        try:
+                            recipient_private_pem = priv_path.read_bytes()
+                        except OSError as exc:
+                            raise ConfigError(
+                                f"cannot read the recipient private key "
+                                f"{priv_path}: {exc}") from exc
+
+            raw_sink = log.raw_rar if log is not None else None
+            lock = JobLock(job_dir)
+            lock.acquire()
+            try:
+                if chain_mode:
+                    reports = verify_chain(
+                        rar_runner_obj, epoch_dir, fix=fix,
+                        accept_new_hash=accept_new_hash,
+                        recipient_private_pem=recipient_private_pem,
+                        recipient_key_id=recipient_key_id,
+                        check=mode, raw_sink=raw_sink)
                 else:
-                    raise ConfigError(
-                        f"config file {config_path} enables encrypted archives, "
-                        f"but no recipient private key was provided "
-                        f"(pass --recipient-private-key)")
+                    tip = chain.tip_archive(epoch_dir)
+                    reports = [verify_archive(
+                        rar_runner_obj, tip, fix=fix,
+                        accept_new_hash=accept_new_hash,
+                        recipient_private_pem=recipient_private_pem,
+                        recipient_key_id=recipient_key_id,
+                        check=mode, raw_sink=raw_sink)]
+            finally:
+                lock.release()
+
+            _print_manifest_encryption_status(reports)
+            print_reports(reports)
+            failed = sum(1 for r in reports if not r.ok)
+            if failed:
+                print(f"{failed} of {len(reports)} archive(s) failed verification",
+                      file=sys.stderr)
+                exit_code = 3
+            else:
+                if mode == "sha256":
+                    print(f"{len(reports)} archive(s) sha256 OK "
+                          f"(content and manifest were not verified)")
+                elif mode == "rar":
+                    print(f"{len(reports)} archive(s) verified OK "
+                          f"(rar t + structure; sha256 not checked)")
+                elif mode == "chain":
+                    print(f"chain linkage OK for {len(reports)} archive(s) "
+                          f"(content not checked)")
+                else:
+                    print(f"{len(reports)} archive(s) verified OK")
+                exit_code = 0
+            return exit_code
+        except BackuperError as exc:
+            exit_code = exc.exit_code
+            if log is not None:
+                log.write(f"error: {exc}\n")
+            raise
+        except KeyboardInterrupt:
+            exit_code = 130
+            if log is not None:
+                log.write("interrupted\n")
+            raise
+        except Exception as exc:  # noqa: BLE001 — recorded, then re-raised
+            exit_code = None
+            if log is not None:
                 try:
-                    recipient_private_pem = priv_path.read_bytes()
-                except OSError as exc:
-                    raise ConfigError(
-                        f"config file {config_path} enables encrypted archives, "
-                        f"but the recipient private key {priv_path} cannot be "
-                        f"read: {exc}") from exc
-
-    lock = JobLock(job_dir)
-    lock.acquire()
-    try:
-        if chain_mode:
-            reports = verify_chain(
-                runner, epoch_dir, fix=fix, accept_new_hash=accept_new_hash,
-                recipient_private_pem=recipient_private_pem,
-                trusted_signing_pem=trusted_signing_pem,
-                recipient_key_id=recipient_key_id)
-        else:
-            tip = chain.tip_archive(epoch_dir)
-            reports = [verify_archive(
-                runner, tip, fix=fix, accept_new_hash=accept_new_hash,
-                recipient_private_pem=recipient_private_pem,
-                trusted_signing_pem=trusted_signing_pem,
-                recipient_key_id=recipient_key_id)]
-    finally:
-        lock.release()
-
-    _print_manifest_encryption_status(reports)
-    print_reports(reports)
-    failed = sum(1 for r in reports if not r.ok)
-    if failed:
-        print(f"{failed} of {len(reports)} archive(s) failed verification",
-              file=sys.stderr)
-        return 3
-    print(f"{len(reports)} archive(s) verified OK")
-    return 0
+                    log.write(f"error: {exc}\n")
+                except Exception:  # noqa: BLE001 — logging must never break the run
+                    pass
+            raise
 
 
 # ---------------------------------------------------------------------------
@@ -1254,10 +1484,12 @@ def cmd_list(job_dir: Path, rar_path: str | None = None) -> int:
     for epoch_dir in epochs:
         archives = chain.epoch_archives(epoch_dir)
         try:
-            full = chain.epoch_full(epoch_dir)
-            full_note = f"full: {full.name}"
-        except EpochError:
-            full_note = "full: MISSING"
+            full = chain.epoch_full_or_none(epoch_dir)
+        except EpochError as exc:
+            full = None
+            full_note = f"full: ERROR ({exc})"
+        else:
+            full_note = f"full: {full.name}" if full is not None else "full: MISSING"
         print(f"{epoch_dir.name}  ({full_note})")
         if not archives:
             print("  (no archives)")
@@ -1289,6 +1521,11 @@ def cmd_list(job_dir: Path, rar_path: str | None = None) -> int:
                     and manifest.previous_filename == prev_name
                     and manifest.previous_manifest_id == prev_manifest.manifest_id):
                 marker = "\u2713 linked"          # ✓
+            elif (full is None and manifest.previous_filename is not None
+                    and chain.is_full_name(manifest.previous_filename)):
+                # the chain continues from a diff after the epoch full was
+                # deleted/moved away (verify --chain tolerates this too)
+                marker = "\u2713 linked (full missing)"   # ✓
             else:
                 marker = "\u2717 broken"          # ✗
             created = manifest.created_utc[:19] + "Z"

@@ -1,10 +1,14 @@
-"""Tests for the archiver hashing / sidecar helpers (no RAR required)."""
+"""Tests for the archiver hashing / sidecar helpers (RAR only for the
+encryption-envelope test; everything else is pure Python)."""
 
+import dataclasses
 import hashlib
+import json
 import os
 import uuid
 
 import backuper.archiver as archiver
+import backuper.crypto as crypto
 import backuper.rar_runner as rar_runner
 from backuper.archiver import (
     CreateOutcome,
@@ -15,8 +19,24 @@ from backuper.archiver import (
     write_sidecar,
     write_sidecar_with_progress,
 )
+from backuper.config import config_from_bytes
 from backuper.errors import EpochError
-from backuper.models import Manifest, Snapshot
+from backuper.models import (
+    ENCRYPTION_DATA,
+    LEGACY_MANIFEST_SIGNATURE_MEMBER,
+    Manifest,
+    Snapshot,
+)
+
+# Recipient keypair for the encrypted-archive test (RSA-3072 gen is
+# CPU-heavy; generated once for the whole module).
+_KEYS_CACHE: dict = {}
+
+
+def _recipient_keypair() -> tuple[bytes, bytes, str]:
+    if "keys" not in _KEYS_CACHE:
+        _KEYS_CACHE["keys"] = crypto.generate_recipient_keypair()
+    return _KEYS_CACHE["keys"]
 
 
 def _payload() -> bytes:
@@ -124,7 +144,7 @@ def _make_spec(tmp_path, name_ts="2026-01-01_000000"):
         epoch_dir=epoch, source=src, archive_type="full", name_ts=name_ts,
         manifest=manifest, snapshot=snapshot, config_bytes=b"source: x\n",
         compression=0, files_to_add=[], empty_dirs_to_add=[], warnings=[],
-        config=None, dek=None, signing_private_pem=None,
+        config=None, dek=None,
     ), epoch
 
 
@@ -187,3 +207,50 @@ def test_create_archive_existing_target_raises(tmp_path):
         raise AssertionError("expected EpochError")
     assert target.read_bytes() == before
     assert not (epoch / f"{spec.name_ts}_full.rar.tmp").is_file()
+
+
+# ---------------------------------------------------------------------------
+# encrypted archives: envelope only, no detached signature member
+# ---------------------------------------------------------------------------
+
+def _encrypted_spec(tmp_path) -> tuple[CreateSpec, str]:
+    """A real encrypted full CreateSpec (recipient key in the config)."""
+    _, rec_pub, rec_id = _recipient_keypair()
+    spec, _epoch = _make_spec(tmp_path)
+    pem_block = "\n".join(
+        "  " + line for line in rec_pub.decode("ascii").strip().splitlines())
+    cfg_bytes = (
+        f"source: {spec.source.as_posix()}\n"
+        f"recipient_public_key: |\n{pem_block}\n"
+    ).encode()
+    spec = dataclasses.replace(
+        spec, config=config_from_bytes(cfg_bytes),
+        dek=crypto.generate_archive_password())
+    return spec, rec_id
+
+
+def test_encrypted_archive_has_envelope_and_no_signature_member(tmp_path, rar):
+    spec, rec_id = _encrypted_spec(tmp_path)
+
+    outcome = create_archive(rar, spec, progress=False)
+    assert outcome.archive.is_file()
+
+    entries = rar_runner.list_entries(rar, outcome.archive)
+    files, _folders, problems = archiver.split_entries(entries)
+    assert not problems, problems
+    # readable metadata stays open; no legacy detached signature was staged
+    assert ".backup/manifest.json" in files
+    assert ".backup/files.json" in files
+    assert ".backup/config.yaml" in files
+    assert LEGACY_MANIFEST_SIGNATURE_MEMBER not in files
+
+    raw = rar_runner.read_service_member(
+        rar, outcome.archive, ".backup/manifest.json")
+    data = json.loads(raw.decode("utf-8"))
+    man = Manifest.from_json(data)
+    assert man.encryption == ENCRYPTION_DATA
+    assert man.wrapped_keys is not None and len(man.wrapped_keys) == 1
+    assert man.wrapped_keys[0]["recipient_key_id"] == rec_id
+    assert man.wrapped_keys[0]["algorithm"] == crypto.WRAP_ALGORITHM
+    # signing metadata is gone from newly created manifests
+    assert "signing_key_id" not in data

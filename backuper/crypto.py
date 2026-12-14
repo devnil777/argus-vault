@@ -1,4 +1,4 @@
-"""Crypto layer: per-archive DEK wrapping and manifest signing.
+"""Crypto layer: per-archive DEK wrapping with the recipient's RSA key.
 
 Scheme (user-approved design):
 
@@ -9,11 +9,8 @@ Scheme (user-approved design):
 - The DEK is wrapped (encrypted) with the recipient's RSA-3072 public key
   (:func:`wrap_key`, RSA-OAEP with SHA-256) and stored, as JSON, inside the
   archive's metadata.
-- The metadata is signed with an Ed25519 key (:func:`sign_bytes` /
-  :func:`verify_bytes`); the signature is detached, computed over the EXACT
-  bytes it covers (no canonical-JSON reshuffling).
-- ``config.yaml`` holds PUBLIC keys only (PEM). Private keys live
-  elsewhere (operator secrets) and are NEVER logged, never passed
+- ``config.yaml`` holds the PUBLIC key only (PEM). The private key lives
+  elsewhere (operator secrets) and is NEVER logged, never passed
   on the command line (argv is world-readable via process listings), and
   never embedded in archives. Only functions that explicitly take a
   private-PEM argument ever touch one, and none of them include it in an
@@ -21,15 +18,17 @@ Scheme (user-approved design):
 
 Key identifiers: a ``key_id`` is the first 16 bytes of SHA-256 over the
 DER-encoded SubjectPublicKeyInfo, lowercased hex (32 chars) -- a short,
-stable fingerprint used to match a wrapped key / signature to the
-configured public key without trusting its self-declared identity.
+stable fingerprint used to match a wrapped key to the configured public
+key without trusting its self-declared identity.
+
+This module is encryption-only: manifest signing was removed. Only RSA
+keys are accepted; anything else raises :class:`KeyFormatError`.
 
 Exceptions: this module carries its own tiny hierarchy rooted at
-:class:`CryptoError` (KeyFormatError, DecryptionError, SignatureError). It
-is deliberately local to avoid an edit conflict with
-``backuper.errors``; a later integration wave may re-home the classes
-under the ``BackuperError`` tree -- keep the names stable, they are
-exported at module level.
+:class:`CryptoError` (KeyFormatError, DecryptionError). It is deliberately
+local to avoid an edit conflict with ``backuper.errors``; a later
+integration wave may re-home the classes under the ``BackuperError`` tree
+-- keep the names stable, they are exported at module level.
 """
 
 from __future__ import annotations
@@ -42,22 +41,18 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ed25519, padding, rsa
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 __all__ = [
     "CryptoError",
     "KeyFormatError",
     "DecryptionError",
-    "SignatureError",
     "DEK_SIZE",
     "WRAP_ALGORITHM",
-    "SIG_ALGORITHM",
     "PublicKey",
     "PrivateKey",
     "generate_recipient_keypair",
-    "generate_signing_keypair",
     "load_public_pem",
     "load_private_pem",
     "key_id_for_public",
@@ -67,22 +62,18 @@ __all__ = [
     "wrap_key",
     "unwrap_key",
     "WrappedKey",
-    "sign_bytes",
-    "verify_bytes",
-    "Signature",
 ]
 
 # 32 random bytes -> 64-char lowercase hex, comfortably above RAR's
 # practical password limits and printable over stdin without quoting.
 DEK_SIZE = 32
 
-# Literal algorithm tags stored alongside wrapped keys / signatures so
-# manifests are self-describing and forward-compatible.
+# Literal algorithm tag stored alongside wrapped keys so manifests are
+# self-describing and forward-compatible.
 WRAP_ALGORITHM = "RSA-OAEP-SHA256"
-SIG_ALGORITHM = "Ed25519"
 
-PublicKey = rsa.RSAPublicKey | ed25519.Ed25519PublicKey
-PrivateKey = rsa.RSAPrivateKey | ed25519.Ed25519PrivateKey
+PublicKey = rsa.RSAPublicKey
+PrivateKey = rsa.RSAPrivateKey
 
 
 # ---------------------------------------------------------------------------
@@ -99,10 +90,6 @@ class KeyFormatError(CryptoError):
 
 class DecryptionError(CryptoError):
     """Unwrapping a DEK failed: wrong recipient key or corrupted data."""
-
-
-class SignatureError(CryptoError):
-    """Signature verification failed: bad key, wrong key id, or bad sig."""
 
 
 # ---------------------------------------------------------------------------
@@ -135,17 +122,6 @@ def generate_recipient_keypair() -> tuple[bytes, bytes, str]:
     return private_pem, public_pem, key_id_for_public(private.public_key())
 
 
-def generate_signing_keypair() -> tuple[bytes, bytes, str]:
-    """Generate an Ed25519 signing keypair for manifest signatures.
-
-    Returns ``(private_pem, public_pem, key_id)``; PEM is PKCS8 / SPKI.
-    """
-    private = ed25519.Ed25519PrivateKey.generate()
-    private_pem = _serialize_pem(private, private=True)
-    public_pem = _serialize_pem(private.public_key(), private=False)
-    return private_pem, public_pem, key_id_for_public(private.public_key())
-
-
 def key_id_for_public(public: Any) -> str:
     """Stable short fingerprint: SHA-256[:16] of the DER SPKI, lowercase hex."""
     der = public.public_bytes(
@@ -159,7 +135,8 @@ def canonical_public_pem(data: bytes) -> bytes:
     """Canonicalize a public-key PEM by loading and re-serializing it.
 
     YAML-stored keys may differ in trailing newline / spacing; the
-    canonical form makes them byte-comparable.
+    canonical form makes them byte-comparable. Non-RSA keys are rejected
+    (via :func:`load_public_pem`).
     """
     return _serialize_pem(load_public_pem(data), private=False)
 
@@ -185,22 +162,27 @@ def _parse_private(data: bytes) -> Any:
 
 
 def load_public_pem(data: bytes) -> PublicKey:
-    """Load a PEM public key (RSA or Ed25519); tolerant to stray whitespace."""
+    """Load a PEM RSA public key; tolerant to stray whitespace."""
     if isinstance(data, str):
         data = data.encode("ascii", errors="strict")
-    return _parse_public(data)
+    key = _parse_public(data)
+    if not isinstance(key, rsa.RSAPublicKey):
+        raise KeyFormatError(
+            f"recipient key must be RSA, got {key.__class__.__name__}"
+        )
+    return key
 
 
 def load_private_pem(data: bytes) -> PrivateKey:
-    """Load a PEM private key (RSA or Ed25519); tolerant to stray whitespace."""
+    """Load a PEM RSA private key; tolerant to stray whitespace."""
     if isinstance(data, str):
         data = data.encode("ascii", errors="strict")
     key = _parse_private(data)
-    if isinstance(key, (rsa.RSAPrivateKey, ed25519.Ed25519PrivateKey)):
-        return key
-    raise KeyFormatError(
-        f"unsupported private key type {key.__class__.__name__}"
-    )
+    if not isinstance(key, rsa.RSAPrivateKey):
+        raise KeyFormatError(
+            f"recipient private key must be RSA, got {key.__class__.__name__}"
+        )
+    return key
 
 
 # ---------------------------------------------------------------------------
@@ -310,10 +292,6 @@ def unwrap_key(private_pem: bytes, wrapped: WrappedKey) -> bytes:
     private key material.
     """
     private = load_private_pem(private_pem)
-    if not isinstance(private, rsa.RSAPrivateKey):
-        raise DecryptionError(
-            f"recipient private key must be RSA, got {private.__class__.__name__}"
-        )
     pub_id = key_id_for_public(private.public_key())
     if wrapped.recipient_key_id != pub_id:
         raise DecryptionError(
@@ -335,98 +313,3 @@ def unwrap_key(private_pem: bytes, wrapped: WrappedKey) -> bytes:
         )
     except ValueError as exc:
         raise DecryptionError(f"cannot unwrap key: {exc.__class__.__name__}") from exc
-
-
-# ---------------------------------------------------------------------------
-# Signature (dataclass)
-# ---------------------------------------------------------------------------
-
-@dataclass
-class Signature:
-    """A detached Ed25519 signature over exact bytes, embeddable in a manifest."""
-
-    algorithm: str = SIG_ALGORITHM
-    signing_key_id: str = ""
-    signature: str = ""  # base64 of the 64-byte Ed25519 signature
-
-    def to_json(self) -> dict[str, str]:
-        """Return a small plain dict (JSON-ready) for manifest metadata."""
-        return {
-            "algorithm": self.algorithm,
-            "signing_key_id": self.signing_key_id,
-            "signature": self.signature,
-        }
-
-    @classmethod
-    def from_json(cls, data: Mapping[str, Any] | str) -> Signature:
-        """Build a :class:`Signature` from a dict or its JSON string."""
-        raw: Any = data
-        if isinstance(raw, (str, bytes)):
-            try:
-                raw = json.loads(raw)
-            except ValueError as exc:
-                raise KeyFormatError("Signature JSON is not valid JSON") from exc
-        if not isinstance(raw, Mapping):
-            raise KeyFormatError("Signature must be a JSON object")
-        algorithm = raw.get("algorithm")
-        if algorithm != SIG_ALGORITHM:
-            raise KeyFormatError(f"unsupported signature algorithm {algorithm!r}")
-        sig = raw.get("signature")
-        if not isinstance(sig, str):
-            raise KeyFormatError("Signature 'signature' must be a base64 string")
-        try:
-            decoded = base64.b64decode(sig, validate=True)
-        except ValueError as exc:
-            raise KeyFormatError("Signature 'signature' is not valid base64") from exc
-        if len(decoded) != 64:
-            raise KeyFormatError("Ed25519 signature must be 64 bytes long")
-        return cls(
-            algorithm=SIG_ALGORITHM,
-            signing_key_id=str(raw.get("signing_key_id", "")),
-            signature=sig,
-        )
-
-
-# ---------------------------------------------------------------------------
-# Sign / verify (detached, over EXACT bytes)
-# ---------------------------------------------------------------------------
-
-def sign_bytes(signing_private_pem: bytes, data: bytes) -> Signature:
-    """Sign ``data`` (exact bytes, no canonicalization) with an Ed25519 key."""
-    private = load_private_pem(signing_private_pem)
-    if not isinstance(private, ed25519.Ed25519PrivateKey):
-        raise SignatureError(
-            f"signing key must be Ed25519, got {private.__class__.__name__}"
-        )
-    raw = private.sign(data)
-    return Signature(
-        algorithm=SIG_ALGORITHM,
-        signing_key_id=key_id_for_public(private.public_key()),
-        signature=base64.b64encode(raw).decode("ascii"),
-    )
-
-
-def verify_bytes(signing_public_pem: bytes, data: bytes, sig: Signature) -> None:
-    """Verify a detached signature over exact ``data`` bytes.
-
-    Raises :class:`SignatureError` on a bad key, a key-id mismatch against
-    the supplied public key, or an invalid signature.
-    """
-    public = load_public_pem(signing_public_pem)
-    if not isinstance(public, ed25519.Ed25519PublicKey):
-        raise SignatureError(
-            f"signing key must be Ed25519, got {public.__class__.__name__}"
-        )
-    if sig.signing_key_id != key_id_for_public(public):
-        raise SignatureError(
-            f"signature claims key {sig.signing_key_id}, "
-            f"configured signing key is {key_id_for_public(public)}"
-        )
-    try:
-        raw = base64.b64decode(sig.signature, validate=True)
-    except ValueError as exc:
-        raise SignatureError("signature payload is not valid base64") from exc
-    try:
-        public.verify(raw, data)
-    except InvalidSignature as exc:
-        raise SignatureError("signature verification failed") from exc

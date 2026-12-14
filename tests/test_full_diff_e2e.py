@@ -6,10 +6,18 @@ import re
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 import conftest
 import pytest
-from conftest import EMPTY_DIR, exclusive_lock, member_text, run_cli, stored_files
+from conftest import (
+    EMPTY_DIR,
+    exclusive_lock,
+    member_text,
+    run_cli,
+    stored_files,
+    writer_lock,
+)
 
 from backuper import rar_runner
 
@@ -328,3 +336,112 @@ def test_diff_new_locked_file_is_skipped_not_archived(job):
     fmap = snap.file_map()
     assert fmap["newlocked.pst"].skipped is True
     assert run_cli(["verify", job.dir, "--chain"]) == 0
+
+# ---------------------------------------------------------------------------
+# allow_shared_files / RAR-compatible sharing probe
+# ---------------------------------------------------------------------------
+
+def test_full_writer_held_pst_is_skipped(job):
+    """A writer sharing only reads blocks RAR; the probe must catch it."""
+    job.make_source(a="x")
+
+    with writer_lock(job.src / "vault.pst"):
+        assert run_cli(["full", job.dir]) == 0
+
+    full = job.full_archive()
+    files, _folders = stored_files(job, full)
+    assert "vault.pst" not in files
+    assert job.snapshot_of(full).file_map()["vault.pst"].skipped is True
+    man = job.manifest_of(full)
+    assert man.counters["skipped"] == 1
+
+
+def test_diff_old_mode_detects_writer_held_pst(job):
+    """The configured-extension probe is now RAR-compatible in plain diffs too."""
+    job.make_source(a="v1")
+    assert run_cli(["full", job.dir]) == 0
+
+    (job.src / "vault.pst").write_bytes(b"changed while locked")
+    (job.src / "a.txt").write_bytes(b"v2")
+    with writer_lock(job.src / "vault.pst"):
+        assert run_cli(["diff", job.dir]) == 0
+
+    diff = job.tip()
+    files, _folders = stored_files(job, diff)
+    assert "vault.pst" not in files and "a.txt" in files
+    snap = job.snapshot_of(diff)
+    assert snap.file_map()["vault.pst"].skipped is True
+    assert run_cli(["verify", job.dir, "--chain"]) == 0
+
+
+def test_diff_allow_shared_files_skips_unlisted_locked_file(job):
+    job.make_source(a="v1")
+    assert run_cli(["full", job.dir]) == 0
+
+    job.make_source(**{"blob.bin": b"x" * 1000})
+    (job.src / "a.txt").write_bytes(b"v2 with a different size")
+    with writer_lock(job.src / "blob.bin"):
+        rc = run_cli(["diff", job.dir, "--allow-shared-files"])
+    assert rc == 0
+
+    diff = job.tip()
+    assert diff.name.endswith("_diff.rar")
+    files, _folders = stored_files(job, diff)
+    assert "blob.bin" not in files and "a.txt" in files
+
+    snap = job.snapshot_of(diff)
+    assert snap.file_map()["blob.bin"].skipped is True
+
+    man = job.manifest_of(diff)
+    assert man.counters["shared_files"] == 1
+    assert man.counters["skipped"] == 1
+
+    log = Path(str(diff) + ".log")
+    assert "shared: blob.bin" in log.read_text(encoding="utf-8")
+    assert run_cli(["verify", job.dir, "--chain"]) == 0
+
+
+def test_diff_without_allow_shared_files_still_fails(job):
+    job.make_source(a="v1")
+    assert run_cli(["full", job.dir]) == 0
+
+    job.make_source(**{"blob.bin": b"x" * 1000})
+    (job.src / "a.txt").write_bytes(b"v2 with a different size")
+    with writer_lock(job.src / "blob.bin"):
+        rc = run_cli(["diff", job.dir])
+    assert rc == 2
+
+
+def test_diff_only_shared_changes_is_noop(job):
+    job.make_source(a="v1")
+    assert run_cli(["full", job.dir]) == 0
+    before = job.archives()
+
+    job.make_source(**{"new.bin": b"new while locked"})
+    with writer_lock(job.src / "new.bin"):
+        rc = run_cli(["diff", job.dir, "--allow-shared-files"])
+    assert rc == 6
+
+    assert job.archives() == before
+    nothing_logs = list(job.latest_epoch().glob("*_diff_nothing.log"))
+    assert len(nothing_logs) == 1
+    text = nothing_logs[0].read_text(encoding="utf-8")
+    assert "no changes detected" in text
+    assert "shared: new.bin" in text
+
+
+def test_diff_allow_shared_files_from_config(job):
+    job.write_config(conftest.default_config_text(job.src)
+                     + "allow_shared_files: true\n")
+    job.make_source(a="v1")
+    assert run_cli(["full", job.dir]) == 0
+
+    job.make_source(**{"blob.bin": b"x" * 1000})
+    (job.src / "a.txt").write_bytes(b"v2 with a different size")
+    with writer_lock(job.src / "blob.bin"):
+        assert run_cli(["diff", job.dir]) == 0
+
+    diff = job.tip()
+    files, _folders = stored_files(job, diff)
+    assert "blob.bin" not in files
+    assert job.manifest_of(diff).counters["shared_files"] == 1

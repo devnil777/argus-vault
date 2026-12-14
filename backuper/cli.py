@@ -4,23 +4,25 @@ Commands are flat sub-commands of a single entry point::
 
     python -m backuper init    [<dir>] [--source PATH] [--generate-keys]
     python -m backuper keygen  <dir> [--force]
-    python -m backuper full    [<dir>] [--rar PATH] [--signing-private-key PATH]
-    python -m backuper diff    [<dir>] [--epoch NAME] [--rar PATH] [--signing-private-key PATH]
+    python -m backuper full    [<dir>] [--rar PATH]
+    python -m backuper diff    [<dir>] [--epoch NAME] [--rar PATH]
+                               [--allow-shared-files | --no-allow-shared-files]
     python -m backuper verify  [<dir>] [--epoch NAME] [--chain] [--fix] [--accept-new-hash] [--rar PATH]
-                              [--recipient-private-key PATH]
+                              [--check {sha256,rar,chain}] [--recipient-private-key PATH]
     python -m backuper list    [<dir>] [--rar PATH]
     python -m backuper password <archive.rar> [--keys-dir PATH] [--rar PATH] [--recipient-private-key PATH]
     python -m backuper diagnose [--rar PATH] [--keep] [-v]
     python -m backuper schedule add <dir> {diff|full}
         (--daily HH:MM | --weekly DAYS --at HH:MM | --interval MINUTES)
-        [--exe PATH] [--rar PATH] [--signing-private-key PATH] [--force] [--no-start-when-available]
+        [--exe PATH] [--rar PATH] [--force] [--no-start-when-available]
+        [--allow-shared-files | --no-allow-shared-files]   (diff only)
     python -m backuper schedule remove <dir> [--kind diff|full|all]
     python -m backuper schedule show [<dir>] [--kind diff|full|all]
 
 ``<dir>`` is the backup job directory (default: the current directory).
-``keygen`` writes the two private PEM key files next to config.yaml and
-records the public keys inside it; ``password`` prints the password of an
-encrypted archive (and nothing else) to stdout.
+``keygen`` writes the single RSA private PEM key file next to config.yaml
+and records the public key inside it; ``password`` prints the password of
+an encrypted archive (and nothing else) to stdout.
 
 Scheduled tasks run only while the user is logged on and write their output
 to <job>\\.schedule.log.
@@ -75,23 +77,21 @@ def build_parser() -> argparse.ArgumentParser:
     init.add_argument("--source", metavar="PATH", default=None,
                       help="source directory to write into the config (must exist)")
     init.add_argument("--generate-keys", action="store_true",
-                      help="also generate the encryption keypairs (public keys go "
-                           "into the config, private PEMs next to it; like 'keygen')")
+                      help="also generate the encryption keypair (the public key goes "
+                           "into the config, the private PEM next to it; like 'keygen')")
 
     keygen = sub.add_parser("keygen",
-                            help="generate encryption keypairs for a job directory")
+                            help="generate the encryption keypair for a job directory")
     keygen.add_argument("dir", nargs="?", default=".", metavar="dir",
                         help="job directory with a config.yaml (default: current directory)")
     keygen.add_argument("--force", action="store_true",
-                        help="overwrite existing private key files and config keys")
+                        help="overwrite the existing private key file and config key")
 
     full = sub.add_parser("full", help="start a new epoch with a full archive")
     _add_dir_and_rar(full, "backup job directory (default: current directory)")
     full.add_argument("--dry-run", action="store_true",
                       help="scan and print statistics without creating an archive")
     full.add_argument("--scheduled", action="store_true", help=argparse.SUPPRESS)
-    full.add_argument("--signing-private-key", metavar="PATH", default=None,
-                      help="path to signing_private.pem (default: next to config.yaml)")
 
     diff = sub.add_parser("diff", help="append a diff archive to the epoch tip")
     _add_dir_and_rar(diff, "backup job directory (default: current directory)")
@@ -100,8 +100,15 @@ def build_parser() -> argparse.ArgumentParser:
     diff.add_argument("--dry-run", action="store_true",
                       help="scan, diff and print statistics without creating an archive")
     diff.add_argument("--scheduled", action="store_true", help=argparse.SUPPRESS)
-    diff.add_argument("--signing-private-key", metavar="PATH", default=None,
-                      help="path to signing_private.pem (default: next to config.yaml)")
+    shared = diff.add_mutually_exclusive_group()
+    shared.add_argument("--allow-shared-files", dest="allow_shared_files",
+                        action="store_true", default=None,
+                        help="tolerate files another process holds open: skip them "
+                             "instead of failing the diff")
+    shared.add_argument("--no-allow-shared-files", dest="allow_shared_files",
+                        action="store_false", default=None,
+                        help="fail the diff when a file cannot be archived because "
+                             "it is shared (explicit override)")
 
     verify = sub.add_parser("verify", help="verify the tip archive or the whole chain")
     _add_dir_and_rar(verify, "backup job directory (default: current directory)")
@@ -113,8 +120,15 @@ def build_parser() -> argparse.ArgumentParser:
                         help="repair damaged archives via the recovery record")
     verify.add_argument("--accept-new-hash", action="store_true",
                         help="accept a changed archive hash and regenerate its "
-                             "sha256 sidecar (with .bak backup) after all "
-                             "structural checks pass")
+                             "sha256 sidecar (with .bak backup); with the default "
+                             "mode only after all structural checks pass, with "
+                             "--check sha256 unconditionally")
+    verify.add_argument("--check", choices=("sha256", "rar", "chain"), default=None,
+                        help="sha256 = hash-only (no metadata/rar t; needs no "
+                             "Rar.exe), rar = rar t + structure (no sha256 "
+                             "sidecar), chain = linkage-only (no hashes/rar "
+                             "t; implies chain scope); default = "
+                             "full checks: sha256 + listing + rar t + structure")
     verify.add_argument("--recipient-private-key", metavar="PATH", default=None,
                         help="path to recipient_private.pem")
     lst = sub.add_parser("list", help="list epochs and their archives")
@@ -127,7 +141,7 @@ def build_parser() -> argparse.ArgumentParser:
         "password", help="print the password of an encrypted archive to stdout")
     password.add_argument("archive", metavar="archive", help="path to the archive (.rar)")
     password.add_argument("--keys-dir", metavar="PATH", default=None,
-                          help="job directory holding config.yaml + the private key files "
+                          help="job directory holding config.yaml + the private key file "
                                "(default: walk up from the archive's directory)")
     password.add_argument("--rar", metavar="PATH", default=None,
                           help="path to Rar.exe (default: search near the script, then PATH)")
@@ -155,12 +169,19 @@ def build_parser() -> argparse.ArgumentParser:
                            help="executable to schedule (default: this backuper)")
     sched_add.add_argument("--rar", metavar="PATH", default=None,
                            help="path to Rar.exe (default: search near the script, then PATH)")
-    sched_add.add_argument("--signing-private-key", metavar="PATH", default=None,
-                           help="path to signing_private.pem")
     sched_add.add_argument("--force", action="store_true",
                            help="overwrite an existing backuper task")
     sched_add.add_argument("--no-start-when-available", action="store_true",
                            help="do not run a missed task once the machine is available")
+    sched_shared = sched_add.add_mutually_exclusive_group()
+    sched_shared.add_argument("--allow-shared-files", dest="allow_shared_files",
+                              action="store_true", default=None,
+                              help="tolerate files another process holds open: skip them "
+                                   "instead of failing the diff (diff tasks only)")
+    sched_shared.add_argument("--no-allow-shared-files", dest="allow_shared_files",
+                              action="store_false", default=None,
+                              help="fail the diff when a file cannot be archived because "
+                                   "it is shared (explicit override)")
 
     sched_remove = sched_sub.add_parser("remove", help="delete scheduled backuper tasks")
     sched_remove.add_argument("dir", nargs="?", default=".", metavar="dir",
@@ -191,7 +212,7 @@ def _run_schedule(args: argparse.Namespace) -> int:
         name = scheduler.create_task(
             args.dir, args.kind, spec, exe=args.exe, rar=args.rar,
             force=args.force, start_when_available=not args.no_start_when_available,
-            signing_private_key=args.signing_private_key)
+            allow_shared_files=args.allow_shared_files)
         print(f"created task {name}")
         print(f"show it with: backuper schedule show {args.dir}")
         return 0
@@ -245,21 +266,21 @@ def _run_command(args: argparse.Namespace) -> int:
             if args.scheduled:
                 _print_scheduled_header("full")
             return runner.cmd_full(args.dir, args.rar, dry_run=args.dry_run,
-                                   progress=not args.scheduled,
-                                   signing_private_key_path=args.signing_private_key)
+                                   progress=not args.scheduled)
         if args.command == "diff":
             from backuper import runner  # noqa: PLC0415
             if args.scheduled:
                 _print_scheduled_header("diff")
             return runner.cmd_diff(args.dir, args.epoch, args.rar,
                                    dry_run=args.dry_run, progress=not args.scheduled,
-                                   signing_private_key_path=args.signing_private_key)
+                                   allow_shared_files=args.allow_shared_files)
         if args.command == "verify":
             from backuper import runner  # noqa: PLC0415
             return runner.cmd_verify(
                 args.dir, args.epoch, chain_mode=args.chain, fix=args.fix,
                 accept_new_hash=args.accept_new_hash, rar_path=args.rar,
-                recipient_private_key_path=args.recipient_private_key)
+                recipient_private_key_path=args.recipient_private_key,
+                check=args.check)
         if args.command == "list":
             from backuper import runner  # noqa: PLC0415
             return runner.cmd_list(args.dir, rar_path=args.rar)

@@ -9,7 +9,7 @@ import pytest
 
 from backuper.config import config_from_bytes
 from backuper.rar_runner import winapi_path
-from backuper.scanner import ScanStats, leaves, scan_source
+from backuper.scanner import ScanStats, leaves, probe_rar_readable, probe_snapshot, scan_source
 
 EMPTY_DIR = conftest.EMPTY_DIR
 
@@ -205,21 +205,72 @@ def test_lock_probe_marks_locked_pst_with_real_size_mtime(tmp_path):
     st = os.stat(winapi_path(src / "db.pst"))
 
     stats = ScanStats()
+    snap, warnings = scan_source(src, cfg_for(src, lock_check_extensions="['.pst']"),
+                                 stats=stats)
+    # scan_source no longer probes: both files are recorded as archivable.
+    assert warnings == []
+    assert stats.files_skipped == 0
+    assert snap.file_map()["db.pst"].skipped is False
+    bytes_before = stats.bytes
+
     with conftest.exclusive_lock(src / "db.pst"):
-        snap, warnings = scan_source(src, cfg_for(src, lock_check_extensions="['.pst']"),
-                                     stats=stats)
-    assert stats.files_skipped == 1           # db.pst locked, free.pst fine
+        result = probe_snapshot(snap, src, ["db.pst", "free.pst"],
+                                tolerate_shared=True, stats=stats)
+
+    assert (result.checked, result.skipped, result.shared) == (2, 1, 1)
     fmap = snap.file_map()
     assert fmap["db.pst"].skipped is True
     assert fmap["db.pst"].sz == 80                       # real size kept
     assert fmap["db.pst"].mt_ns == st.st_mtime_ns        # real mtime kept
     assert fmap["free.pst"].skipped is False             # unlocked control
-    assert any("locked: db.pst" in w for w in warnings)
+    assert stats.files_skipped == 1
+    assert stats.bytes == bytes_before - 80
+    assert any("shared: db.pst" in w for w in result.warnings)
 
-    # after the lock is gone the file is archivable again
+    # after the lock is gone a fresh probe reports nothing
     snap2, warnings2 = scan_source(src, cfg_for(src, lock_check_extensions="['.pst']"))
+    result2 = probe_snapshot(snap2, src, ["db.pst", "free.pst"],
+                             tolerate_shared=True)
+    assert (result2.checked, result2.skipped, result2.shared) == (2, 0, 0)
+    assert result2.warnings == []
     assert snap2.file_map()["db.pst"].skipped is False
     assert warnings2 == []
+
+
+def test_probe_detects_writer_that_shares_only_reads(tmp_path):
+    """A writer with share=READ blocks RAR; the old read/write share missed it."""
+    src = tmp_path / "src"
+    src.mkdir()
+    conftest.make_tree(src, {"held.bin": b"x" * 10})
+    snap, _ = scan_source(src, cfg_for(src))
+    entry = snap.file_map()["held.bin"]
+    assert entry.skipped is False
+
+    with conftest.writer_lock(src / "held.bin"):
+        assert probe_rar_readable(winapi_path(src / "held.bin")) == 32
+        result = probe_snapshot(snap, src, ["held.bin"],
+                                tolerate_shared=True)  # shared errors are skipped either way
+
+    assert (result.checked, result.skipped, result.shared) == (1, 1, 1)
+    assert entry.skipped is True
+    assert entry.sz == 10                        # real size kept
+    assert result.warnings == ["shared: held.bin"]
+
+
+def test_probe_leaves_already_skipped_and_unknown_entries_alone(tmp_path):
+    src = tmp_path / "src"
+    src.mkdir()
+    conftest.make_tree(src, {"ok.txt": b"o", "gone.txt": b"g"})
+    snap, _ = scan_source(src, cfg_for(src))
+    snap.file_map()["gone.txt"].skipped = True
+
+    result = probe_snapshot(snap, src, ["gone.txt", "missing.txt", "ok.txt"],
+                            tolerate_shared=True)
+
+    assert (result.checked, result.skipped, result.shared) == (1, 0, 0)
+    assert snap.file_map()["gone.txt"].skipped is True
+    assert snap.file_map()["ok.txt"].skipped is False
+    assert result.warnings == []
 
 
 def test_case_sensitive_names_preserved(tmp_path):

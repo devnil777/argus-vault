@@ -164,11 +164,13 @@ def build_action(
     *,
     exe: str | None = None,
     rar: str | None = None,
-    signing_private_key: str | None = None,
+    allow_shared_files: bool | None = None,
 ) -> tuple[str, str, str]:
     """Build the scheduled command line, returning (command, arguments, workdir)."""
     if kind not in KINDS:
         raise ValueError(f"unknown kind {kind!r}; expected one of {', '.join(KINDS)}")
+    if kind == "full" and allow_shared_files is not None:
+        raise PreflightError("--allow-shared-files is only valid for diff tasks")
     job_abs = os.path.abspath(job_dir)
     log = os.path.join(job_abs, ".schedule.log")
     program, prefix = detect_backuper_command(exe)
@@ -176,8 +178,9 @@ def build_action(
     pieces = [f'"{program}"', *prefix, kind, f'"{job_abs}"']
     if rar is not None:
         pieces.extend(["--rar", f'"{rar}"'])
-    if signing_private_key is not None:
-        pieces.extend(["--signing-private-key", f'"{signing_private_key}"'])
+    if allow_shared_files is not None:
+        pieces.append(
+            "--allow-shared-files" if allow_shared_files else "--no-allow-shared-files")
     pieces.extend(["--scheduled", f'>> "{log}" 2>&1'])
 
     # A source checkout runs as ``python -m backuper``, which requires the
@@ -374,7 +377,7 @@ def create_task(
     *,
     exe: str | None = None,
     rar: str | None = None,
-    signing_private_key: str | None = None,
+    allow_shared_files: bool | None = None,
     force: bool = False,
     start_when_available: bool = True,
     runner: Runner | None = None,
@@ -399,7 +402,7 @@ def create_task(
             f"task {name!r} already exists; pass --force to replace it")
 
     command, arguments, working_directory = build_action(
-        job_dir, kind, exe=exe, rar=rar, signing_private_key=signing_private_key)
+        job_dir, kind, exe=exe, rar=rar, allow_shared_files=allow_shared_files)
     xml = build_task_xml(
         schedule,
         command,

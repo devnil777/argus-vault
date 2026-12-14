@@ -12,15 +12,17 @@ Order of checks per archive (:func:`verify_archive`):
 5. self-heal: a missing sidecar is regenerated after successful
    verification.
 
-For ENCRYPTED archives (``manifest.encryption == ENCRYPTION_DATA``) two
-gates run before any slow or RAR-level step (no partial results): first
-the detached manifest signature is verified against the config-pinned
-trusted signing public key, then the DEK is unwrapped with the recipient
-private key to derive the RAR password -- which is carried only through
-the bare ``-p`` + stdin forms of ``rar t``/``rar r``. All ``.backup/``
-service-member reads stay passwordless (they are stored unencrypted) and
-the trusted signing key comes from the external file:
-verification pins the key from the job config.
+For ENCRYPTED archives (``manifest.encryption == ENCRYPTION_DATA``) one
+gate runs before any slow or RAR-level step (no partial results): the DEK
+is unwrapped with the recipient private key to derive the RAR password --
+which is carried only through the bare ``-p`` + stdin forms of ``rar
+t``/``rar r``. All ``.backup/`` service-member reads stay passwordless
+(they are stored unencrypted).
+
+Manifests are not signed. Archives created by older versions still carry a
+detached ``.backup/manifest.json.sig`` member: it is treated as optional
+legacy service metadata (never required, never counted as a user file,
+never compared against the snapshot).
 
 The repair flow (:func:`repair_flow`) only REPLACES the archive after the
 repaired copy passes the integrity test, parses and cross-checks -- per
@@ -40,6 +42,7 @@ import os
 import shutil
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -56,7 +59,7 @@ from backuper.archiver import (
 from backuper.errors import EpochError, VerificationError
 from backuper.models import (
     ENCRYPTION_DATA,
-    MANIFEST_SIGNATURE_MEMBER,
+    LEGACY_MANIFEST_SIGNATURE_MEMBER,
     Manifest,
     Snapshot,
 )
@@ -64,10 +67,11 @@ from backuper.progress import PercentProgress, fmt_duration
 from backuper.rar_runner import RarRunner, read_service_member, winapi_path
 from backuper.scanner import leaves
 
-# The manifest member whose detached signature is checked for encrypted
-# manifests (same string as chain._MANIFEST_MEMBER; service members are
-# OPEN and are always read WITHOUT a password).
-_MANIFEST_MEMBER = ".backup/manifest.json"
+# Mode disclaimers printed as report notes (exact text is user-facing).
+_SHA256_ONLY_NOTE = (
+    "check: sha256 only (archive content and manifest were not verified)")
+_CHAIN_ONLY_NOTE = (
+    "check: linkage-only (sha256 and rar t were not verified)")
 
 
 @dataclass
@@ -86,7 +90,7 @@ class VerifyReport:
 
 
 # ---------------------------------------------------------------------------
-# Encrypted-archive unlock (signature verification + DEK unwrap)
+# Encrypted-archive unlock (DEK unwrap)
 # ---------------------------------------------------------------------------
 
 class ArchiveUnlockError(VerificationError):
@@ -96,33 +100,6 @@ class ArchiveUnlockError(VerificationError):
     no usable wrapped key or the DEK cannot be unwrapped with the provided
     recipient private key (CLI exit code 3, verification failure).
     """
-
-
-def verify_manifest_signature(
-    manifest_bytes: bytes, sig_bytes: bytes, trusted_signing_pem: bytes,
-) -> None:
-    """Verify the detached manifest signature over exact member bytes.
-
-    ``sig_bytes`` is the raw ``.backup/manifest.json.sig`` member content
-    (a :class:`backuper.crypto.Signature` JSON serialized by the create
-    flow); the signature covers EXACT ``manifest_bytes`` -- the
-    ``.backup/manifest.json`` member bytes. ``trusted_signing_pem`` is the
-    Ed25519 public PEM pinned by the external signing_public.pem file.
-
-    Raises :class:`backuper.crypto.SignatureError` for every failure
-    (malformed member, unsupported shape, foreign signing key, tampered
-    manifest); messages carry key ids only, never key material.
-    """
-    try:
-        sig_raw = sig_bytes.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise crypto.SignatureError(
-            "manifest signature member is not valid UTF-8") from exc
-    try:
-        sig = crypto.Signature.from_json(sig_raw)
-    except crypto.CryptoError as exc:
-        raise crypto.SignatureError(f"manifest signature member is invalid: {exc}") from exc
-    crypto.verify_bytes(trusted_signing_pem, manifest_bytes, sig)
 
 
 def resolve_archive_password(
@@ -177,6 +154,76 @@ def _tail(text: str, lines: int = 10) -> str:
     return " | ".join(parts[-lines:]) if parts else "(no output)"
 
 
+def _wrap_raw_sink(
+    raw_sink: Callable[[str, object], None] | None,
+    title: str,
+) -> Callable[[object], None] | None:
+    """Adapt the verify-layer ``(title, result)`` sink to rar_runner's shape."""
+    if raw_sink is None:
+        return None
+    return lambda result: raw_sink(title, result)
+
+
+def _verify_sha256_only(report: VerifyReport, *, accept_new_hash: bool) -> None:
+    """Hash-only sidecar verification (``--check sha256``).
+
+    Never touches the manifest, the listing or RAR itself. A read error is
+    reported as a problem instead of escaping (the archive can still be a
+    valid backup, but its hash cannot be checked).
+    """
+    sidecar = Path(str(report.archive) + ".sha256")
+    if not sidecar.is_file():
+        report.notes.append(
+            "sha256 sidecar is missing (archive can still be valid)")
+        try:
+            actual = hash_file_with_progress(
+                report.archive, "the sha256 sidecar", label="sha256 sidecar")
+        except OSError as exc:
+            report.problems.append(
+                f"cannot read the archive for the sha256 check: {exc}")
+            return
+        written, _ = write_sidecar_with_progress(report.archive, digest=actual)
+        if not written:
+            report.problems.append(
+                "sha256 sidecar could not be written after successful "
+                "verification")
+            return
+        report.notes.append(
+            "sha256 sidecar was missing and has been regenerated after "
+            "successful verification")
+        return
+
+    expected_hash = read_sidecar_hash(report.archive)
+    if expected_hash is None:
+        report.notes.append("sha256 sidecar is malformed")
+    try:
+        actual = hash_file_with_progress(
+            report.archive, "the sha256 check", label="sha256 check")
+    except OSError as exc:
+        report.problems.append(
+            f"cannot read the archive for the sha256 check: {exc}")
+        return
+    if expected_hash is not None and actual == expected_hash:
+        return
+
+    report.problems.append(
+        "sha256 mismatch: archive content differs from its sidecar")
+    if not accept_new_hash:
+        return
+    written, _ = write_sidecar_with_progress(
+        report.archive, digest=actual, backup_existing=True)
+    if not written:
+        report.problems.append(
+            "sha256 sidecar could not be regenerated after successful "
+            "verification")
+        return
+    report.notes.append(
+        "sha256 sidecar regenerated (new hash accepted)")
+    report.problems = [
+        p for p in report.problems
+        if "sha256 mismatch: archive content differs from its sidecar" not in p]
+
+
 def verify_archive(
     runner: RarRunner,
     archive: Path,
@@ -185,8 +232,9 @@ def verify_archive(
     accept_new_hash: bool = False,
     expected_files: dict[str, int] | None = None,
     recipient_private_pem: bytes | None = None,
-    trusted_signing_pem: bytes | None = None,
     recipient_key_id: str | None = None,
+    check: str = "all",
+    raw_sink: Callable[[str, object], None] | None = None,
 ) -> VerifyReport:
     """Verify one archive; ``fix=True`` enables repair/sidecar self-healing.
 
@@ -198,15 +246,13 @@ def verify_archive(
 
     Encrypted-archive kwargs (used only when the manifest carries
     ``encryption == ENCRYPTION_DATA``; legacy archives behave exactly as
-    before and a stray ``.sig`` member on them is ignored):
-    ``trusted_signing_pem`` -- the job config's Ed25519 PUBLIC signing
-    PEM (its absence fails the archive outright: no trusted key, no
-    verification); ``recipient_private_pem`` -- the RSA private PEM read
-    from the operator's ``recipient_private.pem`` (absence fails too);
-    ``recipient_key_id`` -- the job config's recipient key id, preferred
-    when picking the manifest entry to unwrap. A bad signature or a
-    failed unlock fails the whole archive BEFORE the sha256/listing/
-    ``rar t`` steps -- no partial results.
+    before and a legacy ``.sig`` member on them is ignored):
+    ``recipient_private_pem`` -- the RSA private PEM read from the
+    operator's ``recipient_private.pem`` (absence fails: no key, no
+    password); ``recipient_key_id`` -- the job config's recipient key id,
+    preferred when picking the manifest entry to unwrap. A failed unlock
+    fails the whole archive BEFORE the sha256/listing/``rar t`` steps --
+    no partial results.
     """
     report = VerifyReport(archive=Path(archive), ok=True)
 
@@ -214,6 +260,13 @@ def verify_archive(
     if not report.archive.is_file():
         report.problems.append("archive file is missing")
         report.ok = False
+        return report
+
+    # 1b. hash-only: no manifest, no listing, no RAR -----------------------
+    if check == "sha256":
+        report.notes.append(_SHA256_ONLY_NOTE)
+        _verify_sha256_only(report, accept_new_hash=accept_new_hash)
+        report.ok = not report.problems
         return report
 
     # 2. metadata (fast; also feeds the rar t indicator) ----------------------
@@ -228,15 +281,20 @@ def verify_archive(
     report.manifest = manifest
     report.snapshot = snapshot
 
-    # 2b. encrypted-manifest gates: signature first, then the DEK password ---
-    #     both BEFORE any slow RAR-level step; failures here fail the whole
-    #     archive (no partial results). Service members stay OPEN: the
-    #     reads below never carry a password.
+    # 2a. linkage-only: metadata is all this mode checks ----------------------
+    if check == "chain":
+        report.notes.append(_CHAIN_ONLY_NOTE)
+        report.ok = not report.problems
+        return report
+
+    # 2b. encrypted-manifest gate: the DEK password BEFORE any slow
+    #     RAR-level step; a failure here fails the whole archive (no
+    #     partial results). Service members stay OPEN: the reads below
+    #     never carry a password.
     rar_password: bytes | None = None
     if manifest.encryption == ENCRYPTION_DATA:
         rar_password, unlock_problem = _unlock_encrypted_manifest(
             runner, report.archive, manifest,
-            trusted_signing_pem=trusted_signing_pem,
             recipient_private_pem=recipient_private_pem,
             recipient_key_id=recipient_key_id)
         if unlock_problem is not None:
@@ -244,30 +302,33 @@ def verify_archive(
             report.ok = False
             return report
 
-    # 3. sidecar ------------------------------------------------------------
-    sidecar = Path(str(report.archive) + ".sha256")
-    sidecar_missing = not sidecar.is_file()
+    # 3. sidecar (skipped by --check rar: hashes are not checked) ------------
+    sidecar_missing = False
     sha_mismatch = False
     actual_digest: str | None = None
-    if sidecar_missing:
-        report.notes.append("sha256 sidecar is missing (archive can still be valid)")
-    else:
-        expected_hash = read_sidecar_hash(report.archive)
-        if expected_hash is None:
-            report.notes.append("sha256 sidecar is malformed")
-            sha_mismatch = True
-            actual_digest = hash_file_with_progress(
-                report.archive, "the sha256 check", label="sha256 check")
+    if check != "rar":
+        sidecar = Path(str(report.archive) + ".sha256")
+        sidecar_missing = not sidecar.is_file()
+        if sidecar_missing:
+            report.notes.append("sha256 sidecar is missing (archive can still be valid)")
         else:
-            actual = hash_file_with_progress(
-                report.archive, "the sha256 check", label="sha256 check")
-            if actual != expected_hash:
+            expected_hash = read_sidecar_hash(report.archive)
+            if expected_hash is None:
+                report.notes.append("sha256 sidecar is malformed")
                 sha_mismatch = True
-                actual_digest = actual
+                actual_digest = hash_file_with_progress(
+                    report.archive, "the sha256 check", label="sha256 check")
+            else:
+                actual = hash_file_with_progress(
+                    report.archive, "the sha256 check", label="sha256 check")
+                if actual != expected_hash:
+                    sha_mismatch = True
+                    actual_digest = actual
 
     # 4. listing (once; feeds both the rar t indicator and the check) --------
-    entries = _list_archive(runner, report.archive)
-    if entries is None:      # problem already recorded; rar t may still run
+    entries = _list_archive(runner, report.archive, raw_sink=raw_sink)
+    if entries is None:      # problem recorded; rar t may still run
+        report.problems.append("archive listing failed")
         report.ok = False
         return report
 
@@ -279,7 +340,8 @@ def verify_archive(
                              total_bytes=total_bytes)
     try:
         t_exit = rar_runner.test_archive(
-            runner, report.archive, progress_callback=tester, password=rar_password)
+            runner, report.archive, progress_callback=tester, password=rar_password,
+            raw_sink=_wrap_raw_sink(raw_sink, f"rar t {report.archive.name}"))
     finally:
         tester.finish()
     if t_exit == 3:
@@ -291,11 +353,10 @@ def verify_archive(
             return report
         ok, repaired, notes, problems = repair_flow(
             runner, report.archive, password=rar_password,
-            trusted_signing_pem=trusted_signing_pem,
-            require_signature=(manifest.encryption == ENCRYPTION_DATA),
             recipient_private_pem=recipient_private_pem,
             recipient_key_id=recipient_key_id,
-            expected_files=expected_files)
+            expected_files=expected_files,
+            check=check, raw_sink=raw_sink)
         report.repaired = repaired
         report.notes.extend(notes)
         if not ok:
@@ -307,14 +368,10 @@ def verify_archive(
         # the report never reflects stale pre-repair data.
         post_ok = True
         post_problems: list[str] = []
-        require_sig = (manifest.encryption == ENCRYPTION_DATA)
         new_manifest: Manifest | None = None
         new_snapshot: Snapshot | None = None
         try:
-            new_manifest = chain.load_manifest(
-                runner, report.archive,
-                trusted_signing_pem=trusted_signing_pem,
-                require_signature=require_sig)
+            new_manifest = chain.load_manifest(runner, report.archive)
             new_snapshot = chain.load_snapshot(runner, report.archive)
         except EpochError as exc:
             post_ok = False
@@ -324,7 +381,6 @@ def verify_archive(
                 and new_manifest.encryption == ENCRYPTION_DATA):
             _, unlock_problem = _unlock_encrypted_manifest(
                 runner, report.archive, new_manifest,
-                trusted_signing_pem=trusted_signing_pem,
                 recipient_private_pem=recipient_private_pem,
                 recipient_key_id=recipient_key_id)
             if unlock_problem is not None:
@@ -332,7 +388,8 @@ def verify_archive(
                 post_problems.append(unlock_problem)
         new_entries = None
         if post_ok:
-            new_entries = _list_archive(runner, report.archive)
+            new_entries = _list_archive(
+                runner, report.archive, raw_sink=raw_sink)
             if new_entries is None:
                 post_ok = False
                 post_problems.append("listing of the repaired archive failed")
@@ -441,40 +498,22 @@ def _unlock_encrypted_manifest(
     archive: Path,
     manifest: Manifest,
     *,
-    trusted_signing_pem: bytes | None,
     recipient_private_pem: bytes | None,
     recipient_key_id: str | None,
 ) -> tuple[bytes | None, str | None]:
-    """Signature + DEK gates for one encrypted archive's manifest.
+    """DEK gate for one encrypted archive's manifest.
 
     Returns ``(password, problem)``: on success problem is None and
     password is the derived RAR password; on any failure password is None
     and problem is the (already provenance-of-failure descriptive) report
-    text. The signature is checked FIRST (provenance before effort);
-    missing/invalid key placeholders list exactly which pieces of access
-    are missing. Raises nothing.
-    """
-    if trusted_signing_pem is None:
-        return None, (
-            "manifest is encrypted but no trusted signing key was provided "
-            "(the external signing_public.pem); the archive origin "
-            "cannot be verified")
-    try:
-        raw_manifest = read_service_member(runner, archive, _MANIFEST_MEMBER)
-    except Exception as exc:  # noqa: BLE001 — any read failure is a problem
-        return None, f"manifest member is unreadable: {exc}"
-    try:
-        sig_bytes = read_service_member(
-            runner, archive, MANIFEST_SIGNATURE_MEMBER)
-    except Exception as exc:  # noqa: BLE001
-        return None, (
-            f"encrypted manifest requires signature member "
-            f"{MANIFEST_SIGNATURE_MEMBER}, which is missing or unreadable: {exc}")
-    try:
-        verify_manifest_signature(raw_manifest, sig_bytes, trusted_signing_pem)
-    except crypto.SignatureError as exc:
-        return None, f"manifest signature verification failed: {exc}"
+    text. Missing key placeholders name exactly which piece of access is
+    missing. Raises nothing.
 
+    ``runner``/``archive`` are accepted for call-site symmetry with the
+    rest of the module: the manifest is already parsed, so nothing is read
+    here (service members -- including the legacy ``.sig`` member -- are
+    never part of unlocking and are never read with a password).
+    """
     if recipient_private_pem is None:
         return None, (
             "manifest is encrypted but no recipient private key was provided "
@@ -487,7 +526,12 @@ def _unlock_encrypted_manifest(
         return None, str(exc)
 
 
-def _list_archive(runner: RarRunner, archive: Path) -> list[dict] | None:
+def _list_archive(
+    runner: RarRunner,
+    archive: Path,
+    *,
+    raw_sink: Callable[[str, object], None] | None = None,
+) -> list[dict] | None:
     """List ``archive`` once with timing prints; None + logged problem on failure.
 
     The entry dicts are shared by the ``rar t`` indicator (totals) and the
@@ -496,7 +540,9 @@ def _list_archive(runner: RarRunner, archive: Path) -> list[dict] | None:
     print(f"listing {archive.name} ...", flush=True)
     t_list = time.monotonic()
     try:
-        entries = rar_runner.list_entries(runner, archive)
+        entries = rar_runner.list_entries(
+            runner, archive,
+            raw_sink=_wrap_raw_sink(raw_sink, f"rar lt {archive.name}"))
     except RuntimeError as exc:
         print(f"  listing failed: {exc}", flush=True)
         return None
@@ -539,17 +585,13 @@ def _structural_check(
     """Service members + listing cross-check; ``expected_files=None`` skips
     the exact user-file check (diff archives without chain context).
 
+    The legacy ``.backup/manifest.json.sig`` member of old archives is
+    optional service metadata and is ignored entirely.
+
     ``entries`` is the shared listing (see :func:`_list_archive`); no second
     listing happens here.
     """
     members = SERVICE_MEMBERS_FULL if manifest.archive_type == "full" else SERVICE_MEMBERS_DIFF
-    # The detached manifest signature member belongs with the service
-    # members of an ENCRYPTED manifest (checked exact-size + readable like
-    # the rest); legacy members lists may already carry it.
-    if manifest.encryption == ENCRYPTION_DATA and not any(
-            m == MANIFEST_SIGNATURE_MEMBER for m in members):
-        # SERVICE_MEMBERS_* is a shared constant; never mutate it.
-        members = list(members) + [MANIFEST_SIGNATURE_MEMBER]
     svc_bytes: dict[str, bytes] = {}
     problems: list[str] = []
     for member in members:
@@ -570,6 +612,12 @@ def _structural_check(
 
     files, folders, split_problems = split_entries(entries)
     problems.extend(split_problems)
+    # Legacy archives carry a detached manifest-signature member. Signing is
+    # gone, so exactly that one member is optional service metadata: never
+    # required, never counted as a user file, never compared against the
+    # snapshot. Only this exact normalized path is dropped (a real user file
+    # such as "docs/contract.pdf.sig" stays a normal user file).
+    files.pop(LEGACY_MANIFEST_SIGNATURE_MEMBER, None)
 
     if manifest.archive_type == "full":
         expected_folders = leaves(snapshot.empty_dirs)
@@ -625,11 +673,11 @@ def repair_flow(
     archive: Path,
     *,
     password: bytes | None = None,
-    trusted_signing_pem: bytes | None = None,
-    require_signature: bool = False,
     recipient_private_pem: bytes | None = None,
     recipient_key_id: str | None = None,
     expected_files: dict[str, int] | None = None,
+    check: str = "all",
+    raw_sink: Callable[[str, object], None] | None = None,
 ) -> tuple[bool, bool, list[str], list[str]]:
     """Repair ``archive`` via its recovery record.
 
@@ -660,7 +708,9 @@ def repair_flow(
 
     print(f"repairing {archive.name} via the recovery record ...", flush=True)
     try:
-        fixed = rar_runner.repair(runner, archive, password=password)
+        fixed = rar_runner.repair(
+            runner, archive, password=password,
+            raw_sink=_wrap_raw_sink(raw_sink, f"rar r {archive.name}"))
     except RuntimeError as exc:
         _repair_leftovers(archive)
         return False, False, notes, [f"repair failed: {exc}"]
@@ -668,7 +718,7 @@ def repair_flow(
     ok = True
     # one listing of the fixed copy: feeds both the test indicator and the
     # structural cross-check below
-    fixed_entries = _list_archive(runner, fixed)
+    fixed_entries = _list_archive(runner, fixed, raw_sink=raw_sink)
     if fixed_entries is None:
         problems.append("listing of the repaired copy failed")
         ok = False
@@ -678,7 +728,9 @@ def repair_flow(
                              cum_bytes=cum_bytes, total_bytes=total_bytes)
     try:
         fixed_exit = rar_runner.test_archive(
-            runner, fixed, progress_callback=tester, password=password)
+            runner, fixed, progress_callback=tester, password=password,
+            raw_sink=_wrap_raw_sink(
+                raw_sink, f"rar t (repaired) {fixed.name}"))
     finally:
         tester.finish()
     if fixed_exit != 0:
@@ -687,22 +739,17 @@ def repair_flow(
     manifest: Manifest | None = None
     snapshot: Snapshot | None = None
     try:
-        manifest = chain.load_manifest(
-            runner, fixed,
-            trusted_signing_pem=trusted_signing_pem,
-            require_signature=require_signature)
+        manifest = chain.load_manifest(runner, fixed)
         snapshot = chain.load_snapshot(runner, fixed)
     except EpochError as exc:
         problems.append(f"repaired copy metadata unreadable: {exc}")
         ok = False
     if ok and fixed_entries is not None and manifest is not None and snapshot is not None:
-        # Encrypted manifests: verify signature (already done by
-        # load_manifest above) and unlock the DEK on the repaired copy
-        # before any structural check.
+        # Encrypted manifests: unlock the DEK on the repaired copy before
+        # any structural check.
         if manifest.encryption == ENCRYPTION_DATA:
             _, unlock_problem = _unlock_encrypted_manifest(
                 runner, fixed, manifest,
-                trusted_signing_pem=trusted_signing_pem,
                 recipient_private_pem=recipient_private_pem,
                 recipient_key_id=recipient_key_id)
             if unlock_problem is not None:
@@ -741,6 +788,50 @@ def repair_flow(
 # Chain verification
 # ---------------------------------------------------------------------------
 
+def _apply_linkage_checks(
+    report: VerifyReport,
+    reports: list[VerifyReport],
+    *,
+    full_name: str | None,
+    full_problem: str,
+) -> None:
+    """Append the chain-linkage notes/problems of one diff report."""
+    manifest = report.manifest
+    if manifest is None or manifest.archive_type != "diff":
+        return
+    if full_problem:
+        report.problems.append(f"epoch has no resolvable full archive: {full_problem}")
+    elif full_name is None:
+        report.notes.append(
+            "epoch has no full archive; base_full linkage was not checked")
+    elif manifest.base_full != full_name:
+        report.problems.append(
+            f"manifest.base_full={manifest.base_full!r} does not match "
+            f"the epoch full archive {full_name!r}")
+    prev_name = manifest.previous_filename
+    prev = next((r for r in reports if r.archive.name == prev_name), None)
+    if prev_name is None:
+        report.problems.append("diff manifest has no previous_filename")
+    elif prev is None and chain.is_full_name(prev_name):
+        report.notes.append(
+            f"previous archive {prev_name} is missing (the epoch's full "
+            f"archive); linkage to it was not checked")
+    elif prev is None or prev.manifest is None:
+        report.problems.append(
+            f"previous archive {prev_name!r} is missing or unreadable")
+    else:
+        if manifest.previous_filename != prev.manifest.filename:
+            report.problems.append(
+                f"manifest.previous_filename={manifest.previous_filename!r} "
+                f"does not match the actual previous archive name "
+                f"{prev.manifest.filename!r}")
+        if manifest.previous_manifest_id != prev.manifest.manifest_id:
+            report.problems.append(
+                f"manifest.previous_manifest_id={manifest.previous_manifest_id!r} "
+                f"does not match {prev.manifest.filename!r} id "
+                f"{prev.manifest.manifest_id!r}")
+
+
 def verify_chain(
     runner: RarRunner,
     epoch_dir: Path,
@@ -748,30 +839,107 @@ def verify_chain(
     fix: bool,
     accept_new_hash: bool = False,
     recipient_private_pem: bytes | None = None,
-    trusted_signing_pem: bytes | None = None,
     recipient_key_id: str | None = None,
+    check: str = "all",
+    raw_sink: Callable[[str, object], None] | None = None,
 ) -> list[VerifyReport]:
     """Verify every archive of the epoch (full first, then diffs by name)
     and check the chain linkage of each diff onto its previous archive.
 
-    The two encrypted-archive kwargs (see :func:`verify_archive`) are
+    ``check`` selects the verification depth (see :func:`verify_archive`):
+    ``all`` (default) runs every check, ``rar`` skips the sha256 sidecar,
+    ``sha256`` hashes only (plus the chain linkage), and ``chain`` reads
+    manifests without keys and checks linkage only.
+
+    The encrypted-archive kwargs (see :func:`verify_archive`) are
     threaded through to every per-archive verification; metadata
-    pre-loading stays lenient (a manifest that fails the signature check
-    is reported by its own archive's verification, not by the
-    pre-loading pass). When the chain's archives are encrypted but the
-    caller provided no keys, the affected archives fail with problem
-    texts naming exactly which pieces of access are missing.
+    pre-loading stays lenient (an unreadable manifest is reported by its
+    own archive's verification, not by the pre-loading pass). When the
+    chain's archives are encrypted but the caller provided no private key,
+    the affected archives fail with problem texts naming exactly which
+    pieces of access are missing.
+
+    A full-less epoch (its ``*_full.rar`` deleted/moved away) still
+    verifies OK: the ``base_full`` linkage is skipped with a note and a
+    missing previous full archive is tolerated with a note. Missing
+    previous DIFF archives stay problems, as do multiple full archives.
     """
     archives = chain.epoch_archives(epoch_dir)
     if not archives:
         raise EpochError(f"epoch {Path(epoch_dir).name} contains no archives")
 
     print(f"preparing chain verification ({len(archives)} archives) ...", flush=True)
+
+    if check == "chain":
+        # Linkage-only: manifests are read WITHOUT keys and no
+        # snapshots are loaded (no diff expectations are derived).
+        t_meta = time.monotonic()
+        manifests: dict[str, Manifest] = {}
+        manifest_errors: dict[str, str] = {}
+        for archive in archives:
+            try:
+                manifests[archive.name] = chain.load_manifest(runner, archive)
+            except EpochError as exc:
+                manifest_errors[archive.name] = str(exc)
+        print(f"  metadata loaded in {fmt_duration(time.monotonic() - t_meta)}",
+              flush=True)
+        resolved_full, full_problem = _resolve_epoch_full(epoch_dir)
+        full_name = resolved_full.name if resolved_full is not None else None
+        reports: list[VerifyReport] = []
+        for archive in archives:
+            report = VerifyReport(
+                archive=archive, ok=True, manifest=manifests.get(archive.name))
+            report.notes.append(_CHAIN_ONLY_NOTE)
+            if report.manifest is None:
+                report.problems.append(
+                    "manifest/files.json unreadable: "
+                    + manifest_errors.get(archive.name, "unknown error"))
+            _apply_linkage_checks(
+                report, reports, full_name=full_name, full_problem=full_problem)
+            report.ok = not report.problems
+            reports.append(report)
+        return reports
+
+    if check == "sha256":
+        # Hash-only per archive (plus the chain linkage): only manifests
+        # are pre-loaded; no snapshots, no diff expectations.
+        t_meta = time.monotonic()
+        manifests = {}
+        manifest_errors: dict[str, str] = {}
+        for archive in archives:
+            try:
+                manifests[archive.name] = chain.load_manifest(runner, archive)
+            except EpochError as exc:
+                manifest_errors[archive.name] = str(exc)
+        print(f"  metadata loaded in {fmt_duration(time.monotonic() - t_meta)}",
+              flush=True)
+        resolved_full, full_problem = _resolve_epoch_full(epoch_dir)
+        full_name = resolved_full.name if resolved_full is not None else None
+        reports = []
+        for archive in archives:
+            report = verify_archive(
+                runner, archive, fix=fix, accept_new_hash=accept_new_hash,
+                expected_files=None,
+                recipient_private_pem=recipient_private_pem,
+                recipient_key_id=recipient_key_id,
+                check=check, raw_sink=raw_sink)
+            if report.manifest is None:
+                report.manifest = manifests.get(archive.name)
+            if report.manifest is None:
+                report.problems.append(
+                    "manifest/files.json unreadable: "
+                    + manifest_errors.get(archive.name, "unknown error"))
+            _apply_linkage_checks(
+                report, reports, full_name=full_name, full_problem=full_problem)
+            report.ok = report.ok and not report.problems
+            reports.append(report)
+        return reports
+
     t_meta = time.monotonic()
     # Pre-load manifests/snapshots to derive the exact per-diff expectations
     # (what the diff SHOULD contain = compute_diff of the two embedded
     # snapshots) and to have the previous archive's data for the linkage.
-    manifests: dict[str, Manifest] = {}
+    manifests = {}
     snapshots: dict[str, Snapshot] = {}
     for archive in archives:
         try:
@@ -801,51 +969,30 @@ def verify_chain(
         expectations[archive.name] = {
             fn: fmap[fn].sz for fn in added if fn in fmap}
 
-    try:
-        full_name = chain.epoch_full(epoch_dir).name
-    except EpochError as exc:
-        full_name = None
-        full_problem = str(exc)
-    else:
-        full_problem = ""
+    resolved_full, full_problem = _resolve_epoch_full(epoch_dir)
+    full_name = resolved_full.name if resolved_full is not None else None
 
-    reports: list[VerifyReport] = []
+    reports = []
     for archive in archives:
         report = verify_archive(
             runner, archive, fix=fix, accept_new_hash=accept_new_hash,
             expected_files=expectations.get(archive.name),
             recipient_private_pem=recipient_private_pem,
-            trusted_signing_pem=trusted_signing_pem,
-            recipient_key_id=recipient_key_id)
-        manifest = report.manifest
-        if manifest is not None and manifest.archive_type == "diff":
-            if full_name is None:
-                report.problems.append(f"epoch has no resolvable full archive: {full_problem}")
-            elif manifest.base_full != full_name:
-                report.problems.append(
-                    f"manifest.base_full={manifest.base_full!r} does not match "
-                    f"the epoch full archive {full_name!r}")
-            prev_name = manifest.previous_filename
-            prev = next((r for r in reports if r.archive.name == prev_name), None)
-            if prev_name is None:
-                report.problems.append("diff manifest has no previous_filename")
-            elif prev is None or prev.manifest is None:
-                report.problems.append(
-                    f"previous archive {prev_name!r} is missing or unreadable")
-            else:
-                if manifest.previous_filename != prev.manifest.filename:
-                    report.problems.append(
-                        f"manifest.previous_filename={manifest.previous_filename!r} "
-                        f"does not match the actual previous archive name "
-                        f"{prev.manifest.filename!r}")
-                if manifest.previous_manifest_id != prev.manifest.manifest_id:
-                    report.problems.append(
-                        f"manifest.previous_manifest_id={manifest.previous_manifest_id!r} "
-                        f"does not match {prev.manifest.filename!r} id "
-                        f"{prev.manifest.manifest_id!r}")
-        report.ok = not report.problems
+            recipient_key_id=recipient_key_id,
+            check=check, raw_sink=raw_sink)
+        _apply_linkage_checks(
+            report, reports, full_name=full_name, full_problem=full_problem)
+        report.ok = report.ok and not report.problems
         reports.append(report)
     return reports
+
+
+def _resolve_epoch_full(epoch_dir: Path) -> tuple[Path | None, str]:
+    """``epoch_full_or_none`` with the error text kept for the report."""
+    try:
+        return chain.epoch_full_or_none(epoch_dir), ""
+    except EpochError as exc:
+        return None, str(exc)
 
 
 def _print_report(report: VerifyReport) -> None:

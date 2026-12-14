@@ -9,10 +9,11 @@ from backuper import runner
 from backuper.config import (
     CONFIG_NAME,
     RECIPIENT_PRIVATE_NAME,
-    SIGNING_PRIVATE_NAME,
     Config,
 )
+from backuper.diffing import DiffResult
 from backuper.models import ENCRYPTION_DATA, Snapshot
+from backuper.scanner import ScanStats
 
 
 def _config(path, source, *, encrypted):
@@ -25,9 +26,7 @@ def _config(path, source, *, encrypted):
         raw_bytes=b"test config",
         path=path,
         recipient_public_pem="recipient public" if encrypted else None,
-        signing_public_pem="signing public" if encrypted else None,
         recipient_key_id="recipient-id" if encrypted else None,
-        signing_key_id="signing-id" if encrypted else None,
     )
 
 
@@ -36,12 +35,13 @@ def _config(path, source, *, encrypted):
     [
         ((), ()),
         ((RECIPIENT_PRIVATE_NAME,), (RECIPIENT_PRIVATE_NAME,)),
-        ((SIGNING_PRIVATE_NAME,), (SIGNING_PRIVATE_NAME,)),
-        ((RECIPIENT_PRIVATE_NAME, SIGNING_PRIVATE_NAME),
-         (RECIPIENT_PRIVATE_NAME, SIGNING_PRIVATE_NAME)),
+        # legacy signing key files next to the config are inert now
+        (("signing_private.pem",), ()),
+        ((RECIPIENT_PRIVATE_NAME, "signing_private.pem"),
+         (RECIPIENT_PRIVATE_NAME,)),
     ],
 )
-def test_private_key_warning_reports_only_existing_sibling_files(
+def test_private_key_warning_reports_only_the_recipient_key(
         tmp_path, capsys, present, expected):
     config_path = tmp_path / CONFIG_NAME
     for name in present:
@@ -53,6 +53,7 @@ def test_private_key_warning_reports_only_existing_sibling_files(
     if expected:
         assert "private key file(s) present next to config.yaml" in captured.err
         assert all(name in captured.err for name in expected)
+        assert "signing" not in captured.err.lower()
     else:
         assert captured.err == ""
     assert "archive" not in captured.err.lower()
@@ -74,7 +75,8 @@ def test_full_dry_run_reports_loaded_config_encryption(
     monkeypatch.setattr(runner, "load_config", lambda _path: cfg)
     monkeypatch.setattr(runner, "_mismatch_warning_for_full", lambda *_args: None)
     monkeypatch.setattr(
-        runner, "_scan_phase", lambda *_args: (Snapshot(files=[], empty_dirs=[]), []))
+        runner, "_scan_phase",
+        lambda *_args: (Snapshot(files=[], empty_dirs=[]), ScanStats(), [], 0.0))
 
     assert runner.cmd_full(job_dir, None, dry_run=True) == 0
 
@@ -88,10 +90,17 @@ def test_full_dry_run_reports_loaded_config_encryption(
     assert "service metadata" not in out
 
 
-@pytest.mark.parametrize("operative_encrypted", [False, True])
+@pytest.mark.parametrize("encrypted", [False, True])
 @pytest.mark.parametrize("has_job_config", [False, True])
 def test_diff_dry_run_reports_embedded_config_encryption(
-        tmp_path, monkeypatch, capsys, operative_encrypted, has_job_config):
+        tmp_path, monkeypatch, capsys, encrypted, has_job_config):
+    """Only consistent epoch/config pairs reach the dry-run output.
+
+    The strict gate refuses a mismatched encryption mode before this point
+    (covered by tests/test_epoch_key_gate.py); here the pairs always match.
+    """
+    if encrypted and not has_job_config:
+        pytest.skip("an encrypted epoch requires the job config (strict gate)")
     job_dir = tmp_path / "job"
     job_dir.mkdir()
     source = tmp_path / "source"
@@ -108,31 +117,38 @@ def test_diff_dry_run_reports_embedded_config_encryption(
     base = SimpleNamespace(
         config_bytes=b"embedded config",
         snapshot=Snapshot(files=[], empty_dirs=[]),
-        manifest=SimpleNamespace(sources=[str(source)]),
+        manifest=SimpleNamespace(
+            sources=[str(source)],
+            encryption=ENCRYPTION_DATA if encrypted else None,
+            wrapped_keys=[{"recipient_key_id": "recipient-id"}] if encrypted else None,
+        ),
+        notes=[],
     )
-    job_cfg = _config(config_path, source, encrypted=not operative_encrypted)
-    operative = _config(Path("<embedded config>"), source,
-                        encrypted=operative_encrypted)
+    job_cfg = _config(config_path, source, encrypted=encrypted)
+    operative = _config(Path("<embedded config>"), source, encrypted=encrypted)
 
     monkeypatch.setattr(runner, "_resolve_runner", lambda _path: (object(), "test"))
     monkeypatch.setattr(runner, "load_config", lambda _path: job_cfg)
     monkeypatch.setattr(runner.chain, "resolve_epoch", lambda *_args: epoch_dir)
-    monkeypatch.setattr(runner.chain, "epoch_full", lambda _epoch: full)
+    monkeypatch.setattr(runner.chain, "epoch_full_or_none", lambda _epoch: full)
     monkeypatch.setattr(runner.chain, "tip_archive", lambda _epoch: tip)
     monkeypatch.setattr(runner.chain, "check_base_archive",
                         lambda *_args, **_kwargs: base)
     monkeypatch.setattr(runner.chain, "config_mismatch_warning", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(runner, "config_from_bytes", lambda _data: operative)
     monkeypatch.setattr(runner.diffing, "compute_diff",
-                        lambda *_args: SimpleNamespace(is_no_op=True))
+                        lambda *_args: DiffResult(
+                            added=[], deleted_files=[], deleted_dirs=[],
+                            added_empty_dirs=[]))
     monkeypatch.setattr(
-        runner, "_scan_phase", lambda *_args: (Snapshot(files=[], empty_dirs=[]), []))
+        runner, "_scan_phase",
+        lambda *_args: (Snapshot(files=[], empty_dirs=[]), ScanStats(), [], 0.0))
 
     assert runner.cmd_diff(job_dir, None, None, dry_run=True) == 0
 
     captured = capsys.readouterr()
     out = captured.out
-    if operative_encrypted:
+    if encrypted:
         assert "encryption: ON" in out
     else:
         assert "encryption:" not in out
@@ -185,7 +201,8 @@ def test_verify_reports_each_manifest_and_checks_keys_only_next_to_config(
     assert "service metadata" not in captured.out
     assert RECIPIENT_PRIVATE_NAME not in captured.err
 
-    (job_dir / SIGNING_PRIVATE_NAME).write_bytes(b"presence only")
+    # legacy signing key files are inert: no warning, no mention anywhere
+    (job_dir / "signing_private.pem").write_bytes(b"presence only")
     assert runner.cmd_verify(
         job_dir, None, chain_mode=True, fix=False, rar_path=None) == 0
-    assert SIGNING_PRIVATE_NAME in capsys.readouterr().err
+    assert "signing" not in capsys.readouterr().err.lower()

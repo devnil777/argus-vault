@@ -516,7 +516,11 @@ def parse_lt(text: str) -> list[dict]:
 
 
 def list_entries(
-    runner: RarRunner, archive: Path, *, password: bytes | None = None
+    runner: RarRunner,
+    archive: Path,
+    *,
+    password: bytes | None = None,
+    raw_sink: Callable[[RarResult], None] | None = None,
 ) -> list[dict]:
     """`rar lt -scfr` the archive and return parsed per-entry dicts.
 
@@ -529,6 +533,9 @@ def list_entries(
     password=None (RAR issues no prompt and consumes nothing from
     stdin; passing the payload anyway is harmless and keeps encrypted-
     header archives testable).
+
+    ``raw_sink`` (optional) is called once with the RarResult before
+    the exit-code check, so failed listings are captured too.
     """
     pw_args, stdin_payload = _rar_password_stdin(password)
     res = runner.run(
@@ -536,6 +543,11 @@ def list_entries(
         cwd=None,
         timeout=120.0,
         stdin_bytes=stdin_payload)
+    if raw_sink is not None:
+        try:
+            raw_sink(res)
+        except Exception:  # noqa: BLE001
+            pass
     if res.exit_code != 0:
         raise RuntimeError(
             f"rar lt failed on {archive.name}: exit {res.exit_code} "
@@ -550,6 +562,7 @@ def test_archive(
     *,
     progress_callback: Callable[[bytes], None] | None = None,
     password: bytes | None = None,
+    raw_sink: Callable[[RarResult], None] | None = None,
 ) -> int:
     """`rar t` the archive with unlimited time. 0 = ok; 3 = damaged.
 
@@ -560,16 +573,29 @@ def test_archive(
     plus the stdin payload — never as ``-p<secret>``. This completely
     prevents the interactive password prompt; a WRONG password surfaces
     as exit 11 ("wrong password") instead of a hang (verified, RAR 7.22).
+
+    ``raw_sink`` (optional) is called once with the RarResult before the
+    exit code is returned.
     """
     pw_args, stdin_payload = _rar_password_stdin(password)
-    return runner.run(
+    res = runner.run(
         ["t", "-scfr", *pw_args, str(archive)],
         stdin_bytes=stdin_payload,
-        stdout_callback=progress_callback).exit_code
+        stdout_callback=progress_callback)
+    if raw_sink is not None:
+        try:
+            raw_sink(res)
+        except Exception:  # noqa: BLE001
+            pass
+    return res.exit_code
 
 
 def repair(
-    runner: RarRunner, archive: Path, *, password: bytes | None = None
+    runner: RarRunner,
+    archive: Path,
+    *,
+    password: bytes | None = None,
+    raw_sink: Callable[[RarResult], None] | None = None,
 ) -> Path:
     """Repair a damaged archive from its recovery record (`rar r -y`).
 
@@ -586,12 +612,20 @@ def repair(
     the bare ``-p`` switch + stdin like everywhere else. Recovery-record
     repair itself does not need the password, so password=None keeps the
     legacy no-stdin behaviour.
+
+    ``raw_sink`` (optional) is called once with the RarResult before the
+    exit-code check.
     """
     pw_args, stdin_payload = _rar_password_stdin(password)
     res = runner.run(
         ["r", "-y", *pw_args, str(archive)],
         cwd=archive.parent,
         stdin_bytes=stdin_payload)
+    if raw_sink is not None:
+        try:
+            raw_sink(res)
+        except Exception:  # noqa: BLE001
+            pass
     if res.exit_code != 0:
         text = res.stdout() + "\n" + res.stderr()
         tail = "\n".join(text.strip().splitlines()[-15:])

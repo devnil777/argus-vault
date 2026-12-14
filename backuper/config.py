@@ -10,32 +10,34 @@ Schema::
     lock_check_extensions: [".pst"]  # optional; files with these exts are probed
                                      # for read-locks before archiving
     compression: 3                   # optional int 0..5, default 3 (RAR -m level)
+    allow_shared_files: true         # optional bool, diff only: skip files another
+                                     # process holds open instead of failing the diff
 
 Strictness: unknown keys are rejected (a typo like ``exclude_extention``
 must not silently disable exclusions), as are missing/empty/non-absolute
 ``source``, non-list extension/dir values, empty entries and ``compression``
 outside 0..5.
 
-Archive encryption keys (optional, both must be set together)::
+Archive encryption key (optional)::
 
     recipient_public_key: |    # PEM of the RSA key whose private half
       -----BEGIN PUBLIC KEY--  # unwraps archive passwords
-    # signing public key lives in signing_public.pem next to config.yaml
-    # (not in config.yaml) -- PEM of the Ed25519 key whose private half
-    # signs manifests (verifier pins trust via that file)
 
-The PUBLIC halves are the only key material in config.yaml (they are
-embedded into every archive with it). The PRIVATE halves live as plain
-PKCS8 PEM FILES next to config.yaml, with fixed names, never as config
-paths and never inside archives:
+The PUBLIC half is the only key material in config.yaml (it is embedded
+into every archive with it). The PRIVATE half lives as a plain PKCS8 PEM
+FILE next to config.yaml, with a fixed name, never as a config path and
+never inside archives::
 
     recipient_private.pem   # unwraps archive passwords (restore/verify/password)
-    signing_private.pem     # signs manifests during full/diff creation
 
-Both keys absent == the legacy unencrypted behaviour. On load each PEM is
-parsed, canonicalized (byte-comparable) and hashed to a stable short
-``key id`` that participates in :func:`semantic_key`, so a config that
-swaps keys is detected by the chain comparison logic.
+Manifest signing was removed. A legacy inline ``signing_public_key`` block
+in the YAML is ignored, and legacy ``signing_public.pem`` /
+``signing_private.pem`` files next to config.yaml have no effect.
+
+With no recipient key the legacy unencrypted behaviour applies. On load
+the PEM is parsed, canonicalized (byte-comparable) and hashed to a stable
+short ``key id`` that participates in :func:`semantic_key`, so a config
+that swaps keys is detected by the chain comparison logic.
 
 The exact raw bytes are kept on the loaded config (``raw_bytes``) because
 they are embedded into every archive and hashed (``config_sha256``). The
@@ -57,20 +59,9 @@ from backuper.errors import ConfigError
 
 CONFIG_NAME = "config.yaml"
 
-# Private-key file names, FIXED, located next to config.yaml (never stored
-# as configurable paths and never embedded into archives).
+# Private-key file name, FIXED, located next to config.yaml (never stored
+# as a configurable path and never embedded into archives).
 RECIPIENT_PRIVATE_NAME = "recipient_private.pem"
-SIGNING_PRIVATE_NAME = "signing_private.pem"
-
-# Public signing key file (FIXED name), located next to config.yaml. The
-# signing PUBLIC key is no longer stored in config.yaml or in manifests;
-# it lives only in this file (and is never embedded into archives).
-SIGNING_PUBLIC_NAME = "signing_public.pem"
-
-_PRIVATE_KEY_NAMES = {
-    "recipient": RECIPIENT_PRIVATE_NAME,
-    "signing": SIGNING_PRIVATE_NAME,
-}
 
 _KNOWN_KEYS = frozenset({
     "source",
@@ -79,6 +70,7 @@ _KNOWN_KEYS = frozenset({
     "lock_check_extensions",
     "compression",
     "recipient_public_key",
+    "allow_shared_files",
 })
 
 # The crypto layer is imported defensively: a backuper installation without
@@ -93,17 +85,11 @@ except ImportError:  # pragma: no cover - exercised without the layer
 def private_key_path(config_path: Path, kind: str) -> Path:
     """Filesystem path of a private key file: next to ``config.yaml``.
 
-    ``kind`` is ``"recipient"`` or ``"signing"`` (ValueError otherwise).
+    ``kind`` must be ``"recipient"`` (ValueError otherwise).
     """
-    name = _PRIVATE_KEY_NAMES.get(kind)
-    if name is None:
+    if kind != "recipient":
         raise ValueError(f"unknown private key kind {kind!r}")
-    return Path(config_path).parent / name
-
-
-def signing_public_key_path(config_path: Path) -> Path:
-    """Filesystem path of the signing PUBLIC key file: next to ``config.yaml``."""
-    return Path(config_path).parent / SIGNING_PUBLIC_NAME
+    return Path(config_path).parent / RECIPIENT_PRIVATE_NAME
 
 
 def _parse_public_key(path: Path, key: str, value: object) -> tuple[str, str]:
@@ -131,12 +117,16 @@ class Config:
     exclude_dirs: list[str]          # normalized lowercase names/Windows paths, no trailing separators
     lock_check_extensions: list[str]  # normalized lowercase ".pst" form
     compression: int                 # 0..5 (RAR -m level)
-    # Encryption keys (None == legacy unencrypted config): canonical PEM
-    # text + stable short key ids; public halves only, repr-safe.
+    # Encryption key (None == legacy unencrypted config): canonical PEM
+    # text + stable short key id; public half only, repr-safe.
     recipient_public_pem: str | None = field(default=None, kw_only=True)
-    signing_public_pem: str | None = field(default=None, kw_only=True)
     recipient_key_id: str | None = field(default=None, kw_only=True)
-    signing_key_id: str | None = field(default=None, kw_only=True)
+    # Diff-only opt-in run policy: tolerate files another process holds open
+    # (RAR exit 6) by skipping them instead of failing the diff. Tri-state on
+    # purpose -- None means the key is absent from this config file (so the
+    # CLI/other-config precedence can apply), True/False is explicit.
+    # Excluded from semantic_key: it is a run policy, not archive semantics.
+    allow_shared_files: bool | None = field(default=None, kw_only=True)
     raw_bytes: bytes                 # EXACT bytes as read from disk (embedded + hashed)
     path: Path                       # where it was loaded from
 
@@ -262,6 +252,9 @@ def _build_config(data: object, path: Path, raw: bytes) -> Config:
     for key in data:
         if not isinstance(key, str):
             raise ConfigError(f"config file {path}: keys must be strings, got {key!r}")
+    # Drop a legacy inline signing key before the unknown-key check so old
+    # configs keep loading; it is ignored entirely.
+    data.pop("signing_public_key", None)
     unknown = sorted(set(data) - _KNOWN_KEYS)
     if unknown:
         raise ConfigError(f"config file {path}: unknown key(s): {', '.join(unknown)}")
@@ -281,6 +274,13 @@ def _build_config(data: object, path: Path, raw: bytes) -> Config:
     if not 0 <= compression <= 5:
         raise ConfigError(f"config file {path}: 'compression' must be in 0..5, got {compression}")
 
+    # Diff-only opt-in policy (tri-state: None == key absent from this file).
+    # bool check before int: isinstance(True, int) is True, ints are rejected.
+    allow_shared_files = data.get("allow_shared_files")
+    if allow_shared_files is not None and not isinstance(allow_shared_files, bool):
+        raise ConfigError(
+            f"config file {path}: 'allow_shared_files' must be a bool, got {allow_shared_files!r}")
+
     exclude_extensions = [normalize_ext(item) for item in _string_list(path, data, "exclude_extensions")]
     lock_check_extensions = [
         normalize_ext(item) for item in _string_list(path, data, "lock_check_extensions")
@@ -292,46 +292,14 @@ def _build_config(data: object, path: Path, raw: bytes) -> Config:
         for item in _string_list(path, data, "exclude_dirs")
     ]
 
-    # Optional encryption keys. recipient_public_key lives in config.yaml;
-    # the signing PUBLIC key lives in the separate signing_public.pem file
-    # next to config.yaml. Both or neither: an encrypted config needs both
-    # halves.
+    # Optional encryption key. Only recipient_public_key in config.yaml
+    # matters; legacy signing key files next to it are never consulted.
     recipient_value = data.get("recipient_public_key")
 
     recipient_public_pem = recipient_key_id = None
     if recipient_value is not None:
         recipient_public_pem, recipient_key_id = _parse_public_key(
             path, "recipient_public_key", recipient_value)
-
-    # signing public key comes ONLY from the dedicated file
-    signing_public_pem = signing_key_id = None
-    sp_path = signing_public_key_path(path)
-    try:
-        if sp_path.is_file():
-            signing_source_value = sp_path.read_text(encoding="utf-8")
-            if str(signing_source_value).strip():
-                signing_public_pem, signing_key_id = _parse_public_key(
-                    path, "signing_public_key", signing_source_value)
-    except OSError:
-        pass
-
-    # both or neither (encrypted behaviour). Embedded configs of the new
-    # format carry only recipient_public_key in config.yaml; signing id
-    # travels via the manifest, so a missing signing file on the embedded
-    # path is not an error.
-    embedded = (Path(path).name == "<embedded config>")
-    if (recipient_value is not None and signing_public_pem is None and not embedded
-            and not sp_path.is_file()):
-        # real job config: signing file must exist
-        raise ConfigError(
-            f"config file {path}: 'recipient_public_key' and the signing public "
-            f"key file ({SIGNING_PUBLIC_NAME}) must be set together "
-            f"(or both absent for unencrypted behaviour)")
-    if recipient_value is None and signing_public_pem is not None:
-        raise ConfigError(
-            f"config file {path}: 'recipient_public_key' and the signing public "
-            f"key file ({SIGNING_PUBLIC_NAME}) must be set together "
-            f"(or both absent for unencrypted behaviour)")
 
     return Config(
         source=source,
@@ -340,25 +308,24 @@ def _build_config(data: object, path: Path, raw: bytes) -> Config:
         lock_check_extensions=lock_check_extensions,
         compression=compression,
         recipient_public_pem=recipient_public_pem,
-        signing_public_pem=signing_public_pem,
         recipient_key_id=recipient_key_id,
-        signing_key_id=signing_key_id,
+        allow_shared_files=allow_shared_files,
         raw_bytes=raw,
         path=path,
     )
 
 
 def semantic_key(cfg: Config) -> tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...],
-                                       int, str | None, str | None]:
+                                       int, str | None]:
     """Hashable value capturing configuration semantics.
 
     Used to compare the job config against the config embedded in the
     previous archive. Deliberately excludes ``raw_bytes``/``path`` so BOM
     or CRLF re-saves of an unchanged config never produce spurious warnings.
 
-    The two key ids are part of the semantics: swapping either public key
+    The recipient key id is part of the semantics: swapping the public key
     (a new keygen) changes the tuple, while reformatting/whitespace-only
-    differences of the same key do not (ids come from the parsed keys).
+    differences of the same key do not (the id comes from the parsed key).
     """
     return (
         os.path.normcase(str(cfg.source)),
@@ -367,8 +334,17 @@ def semantic_key(cfg: Config) -> tuple[str, tuple[str, ...], tuple[str, ...], tu
         tuple(sorted(cfg.lock_check_extensions)),
         cfg.compression,
         cfg.recipient_key_id,
-        cfg.signing_key_id,
     )
+
+
+def resolve_allow_shared_files(cli_value: bool | None, *configs: Config | None) -> bool:
+    """Effective allow_shared_files: CLI wins, then the first config that sets it, else False."""
+    if cli_value is not None:
+        return cli_value
+    for cfg in configs:
+        if cfg is not None and cfg.allow_shared_files is not None:
+            return cfg.allow_shared_files
+    return False
 
 
 class _LiteralStr(str):
@@ -390,19 +366,19 @@ yaml.SafeDumper.add_representer(_LiteralStr, _literal_representer)
 def rewrite_config_with_public_keys(
     path: Path,
     recipient_public_pem: bytes,
-    signing_public_pem: bytes,
     *,
     force: bool,
 ) -> None:
-    """Add/set the two public keys in an existing ``config.yaml`` on disk.
+    """Add/set the recipient public key in an existing ``config.yaml`` on disk.
 
     Used by the keygen flow. The file is re-parsed (tolerating a BOM) and
     re-dumped with ``yaml.safe_dump(sort_keys=False)``: other keys keep
     their values and relative order, but comments are NOT preserved. The
     result is UTF-8 without BOM and LF line endings.
 
-    Raises :class:`ConfigError` when the file already holds a DIFFERENT
-    public key and ``force`` is not set.
+    A legacy inline ``signing_public_key`` is dropped. Raises
+    :class:`ConfigError` when the file holds an unknown key or already has
+    a DIFFERENT ``recipient_public_key`` and ``force`` is not set.
     """
     path = Path(path)
     try:
@@ -428,7 +404,6 @@ def rewrite_config_with_public_keys(
         raise ConfigError(f"config file {path}: unknown key(s): {', '.join(unknown)}")
 
     new_recipient = bytes(recipient_public_pem).decode("ascii").strip()
-    new_signing = bytes(signing_public_pem).decode("ascii").strip()
 
     existing = data.get("recipient_public_key")
     if existing is not None and str(existing).strip() != new_recipient and not force:
@@ -437,42 +412,9 @@ def rewrite_config_with_public_keys(
             f"public key (pass --force to replace it)")
     data["recipient_public_key"] = _LiteralStr(new_recipient)
 
-    # signing public key no longer lives in config.yaml
-    data.pop("signing_public_key", None)
-
     dump = yaml.safe_dump(data, sort_keys=False, allow_unicode=True,
                           default_flow_style=False)
     try:
         path.write_bytes(dump.encode("utf-8"))
     except OSError as exc:
         raise ConfigError(f"cannot write config file {path}: {exc}") from exc
-
-    sp_path = signing_public_key_path(path)
-    if sp_path.is_file():
-        try:
-            existing_file = sp_path.read_text(encoding="utf-8").strip()
-        except OSError as exc:
-            raise ConfigError(f"cannot read signing public key file {sp_path}: {exc}") from exc
-        if existing_file != new_signing and not force:
-            raise ConfigError(
-                f"signing public key file {sp_path}: already holds a different "
-                f"public key (pass --force to replace it)")
-    try:
-        sp_path.write_text(new_signing + "\n", encoding="utf-8", newline="\n")
-    except OSError as exc:
-        raise ConfigError(f"cannot write signing public key file {sp_path}: {exc}") from exc
-
-    sp_path = signing_public_key_path(path)
-    if sp_path.is_file():
-        try:
-            existing_file = sp_path.read_text(encoding="utf-8").strip()
-        except OSError as exc:
-            raise ConfigError(f"cannot read signing public key file {sp_path}: {exc}") from exc
-        if existing_file != new_signing and not force:
-            raise ConfigError(
-                f"signing public key file {sp_path}: already holds a different "
-                f"public key (pass --force to replace it)")
-    try:
-        sp_path.write_text(new_signing + "\n", encoding="utf-8", newline="\n")
-    except OSError as exc:
-        raise ConfigError(f"cannot write signing public key file {sp_path}: {exc}") from exc

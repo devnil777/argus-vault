@@ -49,6 +49,22 @@ def test_diff_dry_run_no_changes(job, capsys):
     assert "no changes detected" in capsys.readouterr().out
 
 
+def test_diff_dry_run_allow_shared_reports_noop(job, capsys):
+    job.make_source(a="x")
+    assert run_cli(["full", job.dir]) == 0
+    capsys.readouterr()
+
+    job.make_source(**{"new.bin": b"locked payload"})
+    with conftest.writer_lock(job.src / "new.bin"):
+        assert run_cli(["diff", "--dry-run", job.dir, "--allow-shared-files"]) == 0
+    out = capsys.readouterr().out
+    assert "probe:" in out and "1 shared/locked" in out
+    assert "no changes detected" in out
+    epoch = job.latest_epoch()
+    assert not list(epoch.glob("*_diff.rar"))
+    assert not list(epoch.glob("*nothing*"))
+
+
 def test_space_problem_boundaries():
     # enough space (bound = 10_500_000 + 1_000_000)
     assert space_problem(free=12_000_000, needed=10_000_000) is None

@@ -27,12 +27,15 @@ Exclusions
     excluded dir is pruned silently) and an unreadable excluded entry is
     dropped silently too.
 
-Lock probing
-    Files whose extension is in ``config.lock_check_extensions`` are
-    probed with ``CreateFileW(GENERIC_READ, share=read|write)``; an open
-    failure (INVALID_HANDLE_VALUE -> sharing violation) means the file
-    cannot be archived: it is recorded with ``skipped=True`` KEEPING its
-    real size/mtime from stat, plus a ``locked:`` warning.
+Sharing probes
+    ``scan_source`` itself never probes locks: every readable file is
+    recorded with its real size/mtime and ``skipped=False``. A separate
+    :func:`probe_snapshot` phase re-opens selected entries exactly the way
+    RAR does (``GENERIC_READ``, sharing only ``FILE_SHARE_READ``) and marks
+    the ones another process holds open as ``skipped`` -- keeping their
+    real size/mtime -- with a ``shared:``/``locked:`` warning. Probing
+    after the scan keeps the scan fast and lets the caller report progress
+    for this phase separately.
 
 Empty dirs
     Computed bottom-up from the recursion's return value: a directory is
@@ -51,11 +54,12 @@ import ctypes
 import ntpath
 import os
 import stat
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from backuper.config import Config, normalize_exclude_dir
+from backuper.errors import PreflightError
 from backuper.models import FileEntry, Snapshot
 from backuper.rar_runner import winapi_path
 
@@ -65,23 +69,26 @@ IO_REPARSE_TAG_SYMLINK = 0xA000000C
 IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003
 _LINK_REPARSE_TAGS = frozenset({IO_REPARSE_TAG_SYMLINK, IO_REPARSE_TAG_MOUNT_POINT})
 
-# CreateFileW constants for the lock probe (see _probe_readable).
+# CreateFileW constants for the RAR-compatible sharing probe
+# (see probe_rar_readable).
 _GENERIC_READ = 0x80000000
-_FILE_SHARE_READWRITE = 0x00000003  # FILE_SHARE_READ | FILE_SHARE_WRITE
+_FILE_SHARE_READ = 0x00000001  # RAR shares reads only
 _OPEN_EXISTING = 3
 _FILE_ATTRIBUTE_NORMAL = 0x80
 _INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 
+# Win32 error codes reported by probe_rar_readable.
+_ERROR_SHARING_VIOLATION = 32
+_ERROR_LOCK_VIOLATION = 33
 
-def _probe_readable(path: str) -> bool:
-    """Best-effort read-open probe: False means the file is locked.
 
-    ``CreateFileW`` with GENERIC_READ and FILE_SHARE_READ|FILE_SHARE_WRITE
-    succeeds on any file no other process holds an exclusive share over;
-    a sharing violation (INVALID_HANDLE_VALUE, error retrievable via
-    ``ctypes.GetLastError``) means RAR would fail on it too -- the caller
-    records the file as ``skipped`` instead of letting the run die.
-    Modeled after ``diagnose._hold_exclusive_lock``.
+def probe_rar_readable(path: str) -> int:
+    """Win32 error of a RAR-compatible read-open probe (0 == readable).
+
+    RAR opens files with GENERIC_READ and shares only FILE_SHARE_READ;
+    using FILE_SHARE_READ here reproduces its sharing checks exactly
+    (a writer that does not share write makes this call fail with
+    ERROR_SHARING_VIOLATION even though a read-only share would pass).
     """
     k32 = ctypes.windll.kernel32
     k32.CreateFileW.restype = ctypes.c_void_p
@@ -91,19 +98,21 @@ def _probe_readable(path: str) -> bool:
     ]
     k32.CloseHandle.restype = ctypes.c_bool
     k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    k32.SetLastError.argtypes = [ctypes.c_uint32]
+    k32.SetLastError(0)
     handle = k32.CreateFileW(
         path,
         _GENERIC_READ,
-        _FILE_SHARE_READWRITE,
+        _FILE_SHARE_READ,
         None,
         _OPEN_EXISTING,
         _FILE_ATTRIBUTE_NORMAL,
         None,
     )
     if handle is None or handle == _INVALID_HANDLE_VALUE:
-        return False
+        return ctypes.GetLastError()
     k32.CloseHandle(handle)
-    return True
+    return 0
 
 
 def is_excluded_dir_name(name: str, exclude_dirs: list[str]) -> bool:
@@ -153,6 +162,10 @@ class ScanStats:
     directories actually walked (excluded and reparse-point dirs are not
     walked). ``empty_dirs`` is only known post-walk (= len of the snapshot
     list, mirrored here for one-stop reporting).
+
+    ``files_skipped`` counts the entries recorded as unreadable by the scan
+    itself (stat failures); :func:`probe_snapshot` later adds the entries
+    it marks skipped and subtracts their bytes from ``bytes``.
     """
 
     files: int = 0
@@ -162,7 +175,71 @@ class ScanStats:
     files_excluded: int = 0      # dropped by exclude_extensions
     dirs_excluded: int = 0       # pruned by exclude_dirs (subtree not walked)
     links_skipped: int = 0       # junction/symlink entries (files + dirs)
-    files_skipped: int = 0       # locked or unreadable (recorded as skipped)
+    files_skipped: int = 0       # unreadable at scan time or skipped by a probe
+
+
+@dataclass
+class ProbeResult:
+    """Outcome of one :func:`probe_snapshot` pass."""
+
+    checked: int = 0
+    skipped: int = 0      # marked skipped by this phase (shared/locked/failed)
+    shared: int = 0       # skipped specifically due to win32 errors 32/33
+    warnings: list[str] = field(default_factory=list)
+
+
+def probe_snapshot(snapshot: Snapshot, source: Path, candidates: Iterable[str],
+                   *, tolerate_shared: bool,
+                   progress: Callable[[], None] | None = None,
+                   stats: ScanStats | None = None) -> ProbeResult:
+    """Probe ``candidates`` for RAR-compatible sharing; mutate ``snapshot``.
+
+    ``candidates`` are relative forward-slash ``fn`` values (already filtered
+    by the caller). Entries missing from the snapshot or already ``skipped``
+    are left alone. A sharing/lock violation marks the entry ``skipped`` in
+    place (its real size/mtime are kept) and records a ``shared:`` warning;
+    other Win32 errors either mark it ``locked:`` (``tolerate_shared=True``,
+    the full/old-diff behaviour) or raise :class:`PreflightError`
+    (``tolerate_shared=False``, the new diff behaviour).
+
+    ``stats`` (a :class:`ScanStats`) is updated in place: ``files_skipped``
+    grows and ``bytes`` shrinks by the skipped entry's size. ``progress`` is
+    called once per candidate after the probe attempt. The snapshot is never
+    re-sorted or rebuilt.
+    """
+    result = ProbeResult()
+    entries = snapshot.file_map()
+    for fn in candidates:
+        entry = entries.get(fn)
+        if entry is None or entry.skipped:
+            if progress is not None:
+                progress()
+            continue
+        result.checked += 1
+        path = winapi_path(Path(source).joinpath(*fn.split("/")))
+        err = probe_rar_readable(path)
+        if err == 0:
+            if progress is not None:
+                progress()
+            continue
+        if err in (_ERROR_SHARING_VIOLATION, _ERROR_LOCK_VIOLATION):
+            entry.skipped = True
+            result.warnings.append(f"shared: {fn}")
+            result.skipped += 1
+            result.shared += 1
+        elif not tolerate_shared:
+            raise PreflightError(
+                f"cannot inspect {fn} for sharing (win32 error {err})")
+        else:
+            entry.skipped = True
+            result.warnings.append(f"locked: {fn} (win32 error {err})")
+            result.skipped += 1
+        if stats is not None:
+            stats.files_skipped += 1
+            stats.bytes = max(0, stats.bytes - entry.sz)
+        if progress is not None:
+            progress()
+    return result
 
 
 def scan_source(source: Path, config: Config, *,
@@ -174,7 +251,9 @@ def scan_source(source: Path, config: Config, *,
     The snapshot's ``files`` are sorted by ``fn`` (case-sensitive) and
     ``empty_dirs`` is sorted; ``fn`` values are relative forward-slash
     paths. ``warnings`` holds English one-liners (may be empty) for every
-    skipped reparse point, locked file and unreadable entry. Raises
+    skipped reparse point and unreadable entry. Sharing/lock probing is a
+    separate phase (:func:`probe_snapshot`): this function records every
+    readable file with its real size/mtime and ``skipped=False``. Raises
     ``OSError`` if the source itself cannot be stated.
 
     ``stats``, when given, is updated in place with the per-category
@@ -191,7 +270,6 @@ def scan_source(source: Path, config: Config, *,
     empty_dirs: list[str] = []
     warnings: list[str] = []
     exclude_exts = frozenset(config.exclude_extensions)
-    lock_exts = frozenset(config.lock_check_extensions)
     exclude_paths = tuple(
         normalized
         for entry in config.exclude_dirs
@@ -292,16 +370,9 @@ def scan_source(source: Path, config: Config, *,
                 has_files = True
                 continue
 
-            if ext in lock_exts and not _probe_readable(entry.path):
-                files.append(FileEntry(
-                    fn=rel, sz=fst.st_size, mt_ns=fst.st_mtime_ns, skipped=True))
-                warnings.append(f"locked: {rel}")
-                stats.files += 1
-                stats.files_skipped += 1
-            else:
-                files.append(FileEntry(fn=rel, sz=fst.st_size, mt_ns=fst.st_mtime_ns))
-                stats.files += 1
-                stats.bytes += fst.st_size
+            files.append(FileEntry(fn=rel, sz=fst.st_size, mt_ns=fst.st_mtime_ns))
+            stats.files += 1
+            stats.bytes += fst.st_size
             has_files = True
 
         return has_files

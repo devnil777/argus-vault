@@ -6,6 +6,7 @@ import re
 import pytest
 
 from backuper.models import (
+    LEGACY_MANIFEST_SIGNATURE_MEMBER,
     SCHEMA_VERSION,
     FileEntry,
     Manifest,
@@ -243,3 +244,34 @@ def test_manifest_from_json_rejects():
         Manifest.from_json({**good, "previous_manifest_id": 5})
     with pytest.raises(ValueError):
         Manifest.from_json({**good, "base_full": 7})
+
+
+def test_manifest_ignores_legacy_signing_key_id_of_any_type():
+    good = make_manifest().to_json()
+    expected = Manifest.from_json(good)
+    for legacy in ("abc", None, 42, ["x"], {"id": 1}):
+        parsed = Manifest.from_json({**good, "signing_key_id": legacy})
+        assert parsed == expected
+        assert "signing_key_id" not in parsed.to_json()
+
+
+def test_manifest_to_json_never_emits_signing_key_id():
+    d = make_manifest().to_json()
+    assert "signing_key_id" not in d
+    # encryption envelope still emitted when set
+    m = make_manifest()
+    m.wrapped_keys = [{"algorithm": "RSA-OAEP-SHA256", "recipient_key_id": "a" * 32,
+                       "wrapped": "AAAA"}]
+    d2 = m.to_json()
+    assert "wrapped_keys" in d2 and "signing_key_id" not in d2
+
+
+def test_legacy_manifest_signature_member_constant():
+    assert LEGACY_MANIFEST_SIGNATURE_MEMBER == ".backup/manifest.json.sig"
+
+
+def test_service_members_do_not_contain_legacy_signature_member():
+    from backuper.archiver import SERVICE_MEMBERS_DIFF, SERVICE_MEMBERS_FULL
+
+    assert LEGACY_MANIFEST_SIGNATURE_MEMBER not in SERVICE_MEMBERS_FULL
+    assert LEGACY_MANIFEST_SIGNATURE_MEMBER not in SERVICE_MEMBERS_DIFF

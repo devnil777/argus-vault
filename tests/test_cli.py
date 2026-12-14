@@ -8,6 +8,7 @@ import conftest
 import pytest
 
 from backuper import __version__
+from backuper.cli import build_parser
 from backuper.lock import JobLock
 
 
@@ -41,6 +42,36 @@ def test_diagnose_help_is_systemexit_zero():
     with pytest.raises(SystemExit) as ei:
         conftest.run_cli(["diagnose", "--help"])
     assert ei.value.code == 0
+
+
+def test_diff_allow_shared_files_tri_state():
+    parser = build_parser()
+    # absent stays None so config precedence can apply
+    assert parser.parse_args(["diff", "."]).allow_shared_files is None
+    assert parser.parse_args(["diff", ".", "--allow-shared-files"]).allow_shared_files is True
+    assert parser.parse_args(["diff", ".", "--no-allow-shared-files"]).allow_shared_files is False
+
+
+def test_diff_allow_shared_files_mutually_exclusive():
+    parser = build_parser()
+    with pytest.raises(SystemExit) as ei:
+        parser.parse_args(["diff", ".", "--allow-shared-files", "--no-allow-shared-files"])
+    assert ei.value.code == 2
+
+
+def test_full_has_no_allow_shared_files_flag():
+    parser = build_parser()
+    with pytest.raises(SystemExit) as ei:
+        parser.parse_args(["full", ".", "--allow-shared-files"])
+    assert ei.value.code == 2
+
+
+def test_schedule_add_allow_shared_files_tri_state():
+    parser = build_parser()
+    base = ["schedule", "add", ".", "diff", "--daily", "03:00"]
+    assert parser.parse_args(base).allow_shared_files is None
+    assert parser.parse_args([*base, "--allow-shared-files"]).allow_shared_files is True
+    assert parser.parse_args([*base, "--no-allow-shared-files"]).allow_shared_files is False
 
 
 def test_noop_diff_maps_to_exit6(job):

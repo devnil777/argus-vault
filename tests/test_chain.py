@@ -9,16 +9,18 @@ import yaml
 from conftest import run_cli, stored_files
 
 from backuper import chain, crypto, rar_runner
-from backuper.config import config_from_bytes, load_config
+from backuper.config import config_from_bytes, load_config, semantic_key
 from backuper.errors import EpochError
-from backuper.models import ENCRYPTION_DATA, MANIFEST_SIGNATURE_MEMBER, json_bytes
+from backuper.models import (
+    ENCRYPTION_DATA,
+    LEGACY_MANIFEST_SIGNATURE_MEMBER,
+    json_bytes,
+)
 
 pytestmark = pytest.mark.skipif(conftest.RAR_PATH is None, reason="Rar.exe not found")
 
 # Real keypairs, generated once per module (RSA-3072 keygen is slowish).
 _RECIPIENT = None   # (private_pem, public_pem, key_id)
-_SIGNER = None
-_OTHER_SIGNER = None
 
 
 def _recipient():
@@ -28,24 +30,8 @@ def _recipient():
     return _RECIPIENT
 
 
-def _signer():
-    global _SIGNER
-    if _SIGNER is None:
-        _SIGNER = crypto.generate_signing_keypair()
-    return _SIGNER
-
-
-def _other_signer():
-    global _OTHER_SIGNER
-    if _OTHER_SIGNER is None:
-        _OTHER_SIGNER = crypto.generate_signing_keypair()
-    return _OTHER_SIGNER
-
-
-def config_text_with_keys(src, *,
-                          recipient_pem: bytes | str | None,
-                          signing_pem: bytes | str | None = None) -> str:
-    """The default job config plus (optionally) the two public PEM blocks."""
+def config_text_with_keys(src, *, recipient_pem: bytes | str | None) -> str:
+    """The default job config plus (optionally) the recipient public PEM block."""
     text = conftest.default_config_text(src)
 
     def block(name: str, pem: bytes | str) -> str:
@@ -80,10 +66,11 @@ def test_diff_into_empty_epoch_dir_is_exit5(job):
 
 
 def test_diff_with_broken_latest_epoch_is_exit5(job):
-    # spec: "если в ней битые архивы -- сбой запуска" (a broken epoch = failure)
+    # spec: "если в ней битые архивы -- сбой запуска" (a broken epoch = failure);
+    # this epoch has no archives at all after the full is deleted.
     job.make_source(a="x")
     assert run_cli(["full", job.dir]) == 0
-    job.full_archive().unlink()           # full is gone -> epoch is broken
+    job.full_archive().unlink()           # full is gone -> epoch has no archives
     assert run_cli(["diff", job.dir]) == 5
 
 
@@ -107,6 +94,89 @@ def test_tip_selection_with_multiple_diffs(job):
     assert man.previous_manifest_id == job.manifest_of(archives[1]).manifest_id
     assert man.base_full == archives[0].name
     assert run_cli(["verify", job.dir, "--chain"]) == 0
+
+
+def test_diff_continues_without_the_epoch_full_archive(job, capsys):
+    job.make_source(**{"a.txt": "1"})
+    assert run_cli(["full", job.dir]) == 0
+    full = job.full_archive()
+    full_name = full.name
+
+    (job.src / "a.txt").write_bytes(b"2")
+    assert run_cli(["diff", job.dir]) == 0
+    first_diff = job.tip()
+
+    full.unlink()                          # the epoch full is gone
+    (job.src / "b.txt").write_bytes(b"3")
+    assert run_cli(["diff", job.dir, "--dry-run"]) == 0
+    dry_err = capsys.readouterr().err
+    assert "has no full archive" in dry_err
+    assert "is missing (the epoch's full archive)" in dry_err
+
+    assert run_cli(["diff", job.dir]) == 0
+
+    err = capsys.readouterr().err
+    assert "has no full archive" in err
+    assert "is missing (the epoch's full archive)" in err
+
+    man = job.manifest_of(job.tip())
+    assert man.previous_filename == first_diff.name
+    assert man.base_full == full_name       # inherited: still names the deleted full
+
+    assert run_cli(["verify", job.dir, "--chain"]) == 0
+    out = capsys.readouterr().out
+    assert "no full archive" in out
+
+    assert run_cli(["list", job.dir]) == 0
+    listed = capsys.readouterr().out
+    assert "linked (full missing)" in listed
+    assert "broken" not in listed
+
+
+def test_diff_refuses_missing_previous_diff_archive(job):
+    job.make_source(**{"a.txt": "1"})
+    assert run_cli(["full", job.dir]) == 0
+    (job.src / "a.txt").write_bytes(b"2")
+    assert run_cli(["diff", job.dir]) == 0
+    first_diff = job.tip()
+    (job.src / "b.txt").write_bytes(b"3")
+    assert run_cli(["diff", job.dir]) == 0
+
+    first_diff.unlink()                    # a missing DIFF previous stays an error
+    (job.src / "c.txt").write_bytes(b"4")
+    assert run_cli(["diff", job.dir]) == 5
+
+
+def test_full_refused_in_diff_only_epoch(job):
+    job.make_source(**{"a.txt": "1"})
+    assert run_cli(["full", job.dir]) == 0
+    (job.src / "a.txt").write_bytes(b"2")
+    assert run_cli(["diff", job.dir]) == 0
+
+    job.full_archive().unlink()            # only the diff archive remains
+    assert run_cli(["full", job.dir]) == 5
+    assert len(job.archives()) == 1
+
+
+def test_epoch_full_or_none_unit(tmp_path):
+    epoch_dir = tmp_path / "2026-01-01"
+    epoch_dir.mkdir()
+    assert chain.epoch_full_or_none(epoch_dir) is None
+
+    full = epoch_dir / "2026-01-01_000000_full.rar"
+    full.write_bytes(b"")
+    (epoch_dir / "2026-01-01_010000_diff.rar").write_bytes(b"")
+    assert chain.epoch_full_or_none(epoch_dir) == full
+    assert chain.epoch_full(epoch_dir) == full
+    assert chain.is_full_name(full.name)
+    assert not chain.is_full_name("2026-01-01_010000_diff.rar")
+
+    (epoch_dir / "2026-01-01_020000_full.rar").write_bytes(b"")
+    with pytest.raises(EpochError) as ei:
+        chain.epoch_full_or_none(epoch_dir)
+    assert "multiple full archives" in str(ei.value)
+    with pytest.raises(EpochError):
+        chain.epoch_full(epoch_dir)
 
 
 # ---------------------------------------------------------------------------
@@ -206,6 +276,21 @@ def test_check_base_archive_previous_file_renamed_away(rar, tmp_path):
     assert "ghost.rar" in str(ei.value)
 
 
+def test_check_base_archive_missing_previous_full_is_a_note(rar, tmp_path):
+    staging = tmp_path / "stage4b"
+    target = tmp_path / "dangling_full_prev.rar"
+    craft_archive(rar, target, staging, {
+        ".backup/manifest.json": manifest_bytes(
+            previous_filename="2026-01-01_000000_full.rar"),
+        ".backup/files.json": VALID_FILES_JSON,
+        ".backup/config.yaml": VALID_CONFIG,
+    })
+    info = chain.check_base_archive(rar, target)
+    assert info.notes == [
+        "previous archive 2026-01-01_000000_full.rar referenced by "
+        "dangling_full_prev.rar is missing (the epoch's full archive)"]
+
+
 def test_check_base_archive_valid_base_passes(rar, tmp_path):
     staging = tmp_path / "stage5"
     target = tmp_path / "good.rar"
@@ -259,38 +344,36 @@ def test_config_mismatch_warning_on_diff_but_archive_config_operative(job, capsy
 
 
 # ---------------------------------------------------------------------------
-# config_mismatch_warning with the encryption-key aspects (7-tuple)
+# config_mismatch_warning with the encryption-key aspect (6-tuple)
 # ---------------------------------------------------------------------------
 
-def test_embedded_semantic_key_is_a_7_tuple_matching_semantic_key(job, tmp_path):
-    """_embedded_semantic_key mirrors config.semantic_key incl. both key ids."""
+def test_embedded_semantic_key_is_a_6_tuple_matching_semantic_key(job, tmp_path):
+    """_embedded_semantic_key mirrors config.semantic_key incl. the key id."""
     config_path = tmp_path / "config.yaml"
     text = config_text_with_keys(
         job.src,
         recipient_pem=_recipient()[1])
     config_path.write_text(text, encoding="utf-8", newline="")
-    (tmp_path / "signing_public.pem").write_text(
-        _signer()[1].decode("ascii"), encoding="utf-8")
     cfg = load_config(config_path)
 
     embedded_bytes = config_path.read_bytes()
     assert cfg.raw_bytes == embedded_bytes
-    assert chain.config_mismatch_warning(
-        cfg, embedded_bytes, embedded_signing_key_id=cfg.signing_key_id) is None
+    assert chain.config_mismatch_warning(cfg, embedded_bytes) is None
 
     data = yaml.safe_load(embedded_bytes)
-    assert chain._embedded_semantic_key(data, cfg.signing_key_id) == (
+    assert chain._embedded_semantic_key(data) == (
         os.path.normcase(str(cfg.source)),
         tuple(sorted(cfg.exclude_extensions)),
         tuple(sorted(cfg.exclude_dirs)),
         tuple(sorted(cfg.lock_check_extensions)),
         cfg.compression,
         cfg.recipient_key_id,
-        cfg.signing_key_id,
     )
+    # signing is gone: the aspect list must stay in lockstep with the tuple
+    assert len(chain._ASPECT_NAMES) == len(semantic_key(cfg)) == 6
     assert tuple(chain._ASPECT_NAMES) == (
         "source", "exclude_extensions", "exclude_dirs", "lock_check_extensions",
-        "compression", "recipient_public_key", "signing_public_key")
+        "compression", "recipient_public_key")
 
 
 def test_embedded_semantic_key_normalizes_absolute_exclude_dirs():
@@ -310,8 +393,6 @@ def test_config_mismatch_key_reformat_is_not_a_mismatch(job, tmp_path):
         config_text_with_keys(job.src,
                               recipient_pem=_recipient()[1]),
         encoding="utf-8", newline="")
-    (tmp_path / "signing_public.pem").write_text(
-        _signer()[1].decode("ascii"), encoding="utf-8")
     cfg = load_config(config_path)
 
     # the embedded copy re-indents the PEM blocks (contents identical)
@@ -320,49 +401,60 @@ def test_config_mismatch_key_reformat_is_not_a_mismatch(job, tmp_path):
     lines = pem.decode("ascii").strip("\n").splitlines()
     reformatted += f"{name}: |2\n" + "\n".join("    " + ln for ln in lines) + "\n"
     assert chain.config_mismatch_warning(
-        cfg, reformatted.encode("ascii"),
-        embedded_signing_key_id=cfg.signing_key_id) is None
+        cfg, reformatted.encode("ascii")) is None
 
 
-def test_config_mismatch_lists_swapped_signing_key_aspect(job, tmp_path):
-    """Swapping the signing key warns on its aspect only (not on others)."""
+def test_config_mismatch_ignores_legacy_inline_signing_key(job, tmp_path):
+    """A legacy embedded signing_public_key is not part of the comparison."""
     config_path = tmp_path / "config.yaml"
     config_path.write_text(
-        config_text_with_keys(job.src,
-                              recipient_pem=_recipient()[1]),
+        config_text_with_keys(job.src, recipient_pem=_recipient()[1]),
         encoding="utf-8", newline="")
-    (tmp_path / "signing_public.pem").write_text(
-        _signer()[1].decode("ascii"), encoding="utf-8")
     cfg = load_config(config_path)
 
-    embedded = config_text_with_keys(job.src,
-                                     recipient_pem=_recipient()[1])
-    warning = chain.config_mismatch_warning(
-        cfg, embedded.encode("ascii"),
-        embedded_signing_key_id=_other_signer()[2])
+    base = config_text_with_keys(job.src, recipient_pem=_recipient()[1])
+    legacy_block = ("signing_public_key: |\n"
+                    "  -----BEGIN PUBLIC KEY-----\n"
+                    "  bGVnYWN5\n"
+                    "  -----END PUBLIC KEY-----\n")
+    assert chain.config_mismatch_warning(
+        cfg, (base + legacy_block).encode("ascii")) is None
+    # ... even when that legacy value is garbage of a different shape
+    assert chain.config_mismatch_warning(
+        cfg, (base + "signing_public_key: 'not a pem'\n").encode("ascii")) is None
+
+
+def test_config_mismatch_lists_swapped_recipient_key_aspect(job, tmp_path):
+    """Swapping the recipient key warns on its aspect only (not on others)."""
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        config_text_with_keys(job.src, recipient_pem=_recipient()[1]),
+        encoding="utf-8", newline="")
+    cfg = load_config(config_path)
+
+    other = crypto.generate_recipient_keypair()
+    embedded = config_text_with_keys(job.src, recipient_pem=other[1])
+    warning = chain.config_mismatch_warning(cfg, embedded.encode("ascii"))
     assert warning is not None
-    assert "signing_public_key" in warning
-    for absent in ("source", "exclude_extensions", "recipient_public_key"):
+    assert "recipient_public_key" in warning
+    for absent in ("source", "exclude_extensions", "lock_check_extensions",
+                   "compression", "signing"):
         assert absent not in warning
 
 
-def test_config_mismatch_lists_swapped_recipient_key_and_all_key_aspects_with_legacy(
-        job, tmp_path):
-    """A legacy embedded config (no keys) mismatches BOTH new aspects."""
+def test_config_mismatch_lists_legacy_embedded_config_as_recipient_aspect(job, tmp_path):
+    """A legacy embedded config (no key) mismatches only the recipient aspect."""
     config_path = tmp_path / "config.yaml"
     config_path.write_text(
-        config_text_with_keys(job.src,
-                              recipient_pem=_recipient()[1]),
+        config_text_with_keys(job.src, recipient_pem=_recipient()[1]),
         encoding="utf-8", newline="")
-    (tmp_path / "signing_public.pem").write_text(
-        _signer()[1].decode("ascii"), encoding="utf-8")
     cfg = load_config(config_path)
 
     warning = chain.config_mismatch_warning(
         cfg, conftest.default_config_text(job.src).encode("utf-8"))
     assert warning is not None
-    for present in ("recipient_public_key", "signing_public_key"):
-        assert present in warning
+    assert "recipient_public_key" in warning
+    assert "signing" not in warning
     for absent in ("source", "exclude_extensions", "lock_check_extensions"):
         assert absent not in warning
 
@@ -371,157 +463,72 @@ def test_config_mismatch_unparsable_embedded_key_is_a_mismatch(job, tmp_path):
     """A garbage PEM in the embedded config cannot match the job key id."""
     config_path = tmp_path / "config.yaml"
     config_path.write_text(
-        config_text_with_keys(job.src,
-                              recipient_pem=_recipient()[1]),
+        config_text_with_keys(job.src, recipient_pem=_recipient()[1]),
         encoding="utf-8", newline="")
-    (tmp_path / "signing_public.pem").write_text(
-        _signer()[1].decode("ascii"), encoding="utf-8")
     cfg = load_config(config_path)
 
     warning = chain.config_mismatch_warning(
         cfg, conftest.default_config_text(job.src).encode("ascii") +
-        b"signing_public_key: 'not a pem'\n")
+        b"recipient_public_key: 'not a pem'\n")
     assert warning is not None
-    assert "signing_public_key" in warning
+    assert "recipient_public_key" in warning
 
 
 # ---------------------------------------------------------------------------
-# Manifest signature verification on load (encrypted manifests)
+# Manifest loading with legacy signature leftovers (signing is gone)
 # ---------------------------------------------------------------------------
 
-def _signed_members(*, sign_bad=False, sign_other=False):
-    """Fresh signed encrypted-manifest member set for craft_archive.
+_NO_LEGACY_KEY = object()
 
-    Returns ``(members: dict[str, bytes], signer_public_pem: bytes)``. The
-    manifest carries a wrapped DEK for a fresh keypair and is signed by
-    the module signer (or, when ``sign_other``, by a different signer).
-    ``sign_bad`` signs bytes that are NOT the stored manifest.
-    """
-    private_pem, public_pem, rid = _recipient()
+
+def _encrypted_members(*, signing_key_id=_NO_LEGACY_KEY, with_sig=False):
+    """Fresh encrypted-manifest member set for craft_archive."""
+    _private_pem, public_pem, _rid = _recipient()
     dek = crypto.generate_archive_password()
-    rid_wrapped = [crypto.wrap_key(public_pem, dek).to_json()]
-    raw_manifest = manifest_bytes(
-        encryption=ENCRYPTION_DATA,
-        wrapped_keys=rid_wrapped,
-        signing_key_id=_signer()[2],
-    )
-    signing_pem = _other_signer()[0] if sign_other else _signer()[0]
-    over = b"tampered: not the manifest bytes" if sign_bad else raw_manifest
-    sig = crypto.sign_bytes(signing_pem, over)
+    overrides = {
+        "encryption": ENCRYPTION_DATA,
+        "wrapped_keys": [crypto.wrap_key(public_pem, dek).to_json()],
+    }
+    if signing_key_id is not _NO_LEGACY_KEY:
+        overrides["signing_key_id"] = signing_key_id
     members = {
-        ".backup/manifest.json": raw_manifest,
+        ".backup/manifest.json": manifest_bytes(**overrides),
         ".backup/files.json": VALID_FILES_JSON,
         ".backup/config.yaml": VALID_CONFIG,
-        MANIFEST_SIGNATURE_MEMBER: json_bytes(sig.to_json()),
     }
-    return members, _signer()[1]
+    if with_sig:
+        members[LEGACY_MANIFEST_SIGNATURE_MEMBER] = json_bytes(
+            {"algorithm": "Ed25519", "signing_key_id": "zz", "signature": ""})
+    return members
 
 
-def test_load_manifest_encrypted_signature_verified_ok(rar, tmp_path):
-    staging = tmp_path / "stage_ok"
-    target = tmp_path / "signed_ok.rar"
-    members, signer_public = _signed_members()
-    craft_archive(rar, target, staging, members)
-    manifest = chain.load_manifest(rar, target, trusted_signing_pem=signer_public)
+def test_load_manifest_encrypted_without_keys_or_sig(rar, tmp_path):
+    staging = tmp_path / "stage_plain"
+    target = tmp_path / "encrypted_plain.rar"
+    craft_archive(rar, target, staging, _encrypted_members())
+    manifest = chain.load_manifest(rar, target)   # no keys, no .sig member
     assert manifest.encryption == ENCRYPTION_DATA
     assert manifest.wrapped_keys
 
 
-def test_load_manifest_encrypted_bad_signature_rejected(rar, tmp_path):
-    staging = tmp_path / "stage_bad"
-    target = tmp_path / "signed_bad.rar"
-    members, signer_public = _signed_members(sign_bad=True)
-    craft_archive(rar, target, staging, members)
-    with pytest.raises(EpochError, match="signature"):
-        chain.load_manifest(rar, target, trusted_signing_pem=signer_public)
+def test_load_manifest_ignores_legacy_signing_key_id(rar, tmp_path):
+    """A stale signing_key_id of ANY type is tolerated and never exposed."""
+    for i, legacy_value in enumerate(("stale-key-id", 42, {"nested": True}, None)):
+        staging = tmp_path / f"stage_key_{i}"
+        target = tmp_path / f"legacy_key_{i}.rar"
+        craft_archive(rar, target, staging,
+                      _encrypted_members(signing_key_id=legacy_value))
+        manifest = chain.load_manifest(rar, target)
+        assert manifest.encryption == ENCRYPTION_DATA
+        assert not hasattr(manifest, "signing_key_id")
+        assert "signing_key_id" not in manifest.to_json()
 
 
-def test_load_manifest_encrypted_wrong_trusted_key_rejected(rar, tmp_path):
-    staging = tmp_path / "stage_slope"
-    target = tmp_path / "signed_wrong_key.rar"
-    members, _ = _signed_members(sign_other=True)
-    craft_archive(rar, target, staging, members)
-    with pytest.raises(EpochError, match="signature verification failed"):
-        chain.load_manifest(
-            rar, target,
-            trusted_signing_pem=b"-----BEGIN PUBLIC KEY-----\nbogus")
-
-
-def test_load_manifest_encrypted_tampered_member_rejected(rar, tmp_path):
-    """The stored manifest differs by 64 bytes from the signed bytes."""
-    members, signer_public = _signed_members()
-    raw = members[".backup/manifest.json"]
-    assert raw.count(b"0" * 64) == 1        # config_sha256 sentinel
-    members[".backup/manifest.json"] = raw.replace(b"0" * 64, b"1" * 64, 1)
-    staging = tmp_path / "stage_flip"
-    target = tmp_path / "signed_tampered.rar"
-    craft_archive(rar, target, staging, members)
-    with pytest.raises(EpochError, match="signature verification failed"):
-        chain.load_manifest(rar, target, trusted_signing_pem=signer_public)
-
-
-def test_load_manifest_encrypted_missing_sig_member_rejected(rar, tmp_path):
-    staging = tmp_path / "stage_nosig"
-    target = tmp_path / "missing_sig.rar"
-    members, signer_public = _signed_members()
-    del members[MANIFEST_SIGNATURE_MEMBER]
-    craft_archive(rar, target, staging, members)
-    with pytest.raises(EpochError) as ei:
-        chain.load_manifest(rar, target, trusted_signing_pem=signer_public)
-    assert MANIFEST_SIGNATURE_MEMBER in str(ei.value)
-
-
-def test_load_manifest_encrypted_no_trusted_key_is_lenient(rar, tmp_path):
-    staging = tmp_path / "stage_tenant"
-    target = tmp_path / "lenient.rar"
-    members, _ = _signed_members()
-    craft_archive(rar, target, staging, members)
-    manifest = chain.load_manifest(rar, target)   # no key, no require_signature
+def test_load_manifest_tolerates_stray_sig_member(rar, tmp_path):
+    """A legacy detached-signature member is ignored, never required."""
+    staging = tmp_path / "stage_sig"
+    target = tmp_path / "encrypted_stray_sig.rar"
+    craft_archive(rar, target, staging, _encrypted_members(with_sig=True))
+    manifest = chain.load_manifest(rar, target)
     assert manifest.encryption == ENCRYPTION_DATA
-
-
-def test_load_manifest_encrypted_require_signature_without_key_fails(rar, tmp_path):
-    staging = tmp_path / "stage_require"
-    target = tmp_path / "require.rar"
-    members, _ = _signed_members()
-    craft_archive(rar, target, staging, members)
-    with pytest.raises(EpochError, match="no trusted signing key"):
-        chain.load_manifest(rar, target, require_signature=True)
-
-
-def test_load_manifest_legacy_with_stray_sig_member_and_key_loads(rar, tmp_path):
-    """A legacy manifest is never signature-checked; a stray .sig member is
-    tolerated (ignored) even when a trusted key is supplied."""
-    signing_priv, _signing_pub, sign_key_id = _signer()
-    raw_manifest = manifest_bytes()          # legacy: no encryption envelope
-    stray_sig = json_bytes({"algorithm": "Ed25519", "signing_key_id": "zz",
-                            "signature": ""})
-    staging = tmp_path / "stage_twin"
-    target = tmp_path / "legacy_stray_sig.rar"
-    craft_archive(rar, target, staging, {
-        ".backup/manifest.json": raw_manifest,
-        ".backup/files.json": VALID_FILES_JSON,
-        ".backup/config.yaml": VALID_CONFIG,
-        MANIFEST_SIGNATURE_MEMBER: stray_sig,
-    })
-    manifest = chain.load_manifest(rar, target, trusted_signing_pem=_signer()[1])
-    assert manifest.encryption is None
-
-
-def test_check_base_archive_threads_signature_kwargs(rar, tmp_path):
-    staging = tmp_path / "stage_base"
-    target = tmp_path / "base.rar"
-    members, signer_public = _signed_members()
-    craft_archive(rar, target, staging, members)
-
-    info = chain.check_base_archive(rar, target, trusted_signing_pem=signer_public)
-    assert info.manifest.encryption == ENCRYPTION_DATA
-
-    members_bad, signer_public = _signed_members(sign_bad=True)
-    staging_bad = tmp_path / "stage_base_bad"
-    target_bad = tmp_path / "base_bad.rar"
-    craft_archive(rar, target_bad, staging_bad, members_bad)
-    with pytest.raises(EpochError, match="signature"):
-        chain.check_base_archive(rar, target_bad, trusted_signing_pem=signer_public)
-
-
+    assert manifest.wrapped_keys

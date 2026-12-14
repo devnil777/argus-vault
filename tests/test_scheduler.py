@@ -293,6 +293,42 @@ def test_build_action_exe_python(tmp_path):
     assert "-m" in args and "backuper" in args
 
 
+def test_build_action_allow_shared_files_true(tmp_path):
+    job = tmp_path / "job"
+    job.mkdir()
+    cmd, args, workdir = scheduler.build_action(job, "diff", allow_shared_files=True)
+    assert "--allow-shared-files" in args.split()
+    assert "--no-allow-shared-files" not in args.split()
+    # flag sits before --scheduled
+    assert args.index("--allow-shared-files") < args.index("--scheduled")
+
+
+def test_build_action_allow_shared_files_false(tmp_path):
+    job = tmp_path / "job"
+    job.mkdir()
+    cmd, args, workdir = scheduler.build_action(job, "diff", allow_shared_files=False)
+    assert "--no-allow-shared-files" in args.split()
+    assert "--allow-shared-files" not in args.split()
+    assert args.index("--no-allow-shared-files") < args.index("--scheduled")
+
+
+def test_build_action_allow_shared_files_unset_omits_flag(tmp_path):
+    job = tmp_path / "job"
+    job.mkdir()
+    cmd, args, workdir = scheduler.build_action(job, "diff")
+    assert "--allow-shared-files" not in args
+    assert "--no-allow-shared-files" not in args
+
+
+def test_build_action_allow_shared_files_rejected_for_full(tmp_path):
+    job = tmp_path / "job"
+    job.mkdir()
+    with pytest.raises(PreflightError, match="only valid for diff"):
+        scheduler.build_action(job, "full", allow_shared_files=True)
+    with pytest.raises(PreflightError, match="only valid for diff"):
+        scheduler.build_action(job, "full", allow_shared_files=False)
+
+
 # ---------------------------------------------------------------------------
 # build_task_xml
 # ---------------------------------------------------------------------------

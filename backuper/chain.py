@@ -18,8 +18,6 @@ Responsibilities:
   ``epoch_full``, ``tip_archive``, ``archive_base_names``),
 - reading the self-describing ``.backup/`` service members out of an
   archive (``load_manifest``, ``load_snapshot``, ``load_embedded_config``),
-  including the detached manifest-signature verification for encrypted
-  manifests (against the config-pinned trusted Ed25519 public key),
 - validating that a candidate base archive is usable for a diff run
   (``check_base_archive`` -- the explicit "previous archive unavailable"
   checks, including the chain-sanity check of the referenced previous
@@ -32,6 +30,10 @@ Responsibilities:
 Every failure raised here is :class:`backuper.errors.EpochError` (CLI
 exit code 5). Directory listings use plain pathlib: job/epoch dirs are
 chosen by the user, so no ``\\\\?\\`` path handling is applied here.
+
+Manifests are not signed: archives from older versions may still carry a
+detached ``.backup/manifest.json.sig`` member (and a stale
+``signing_key_id`` field in the manifest); both are tolerated and ignored.
 """
 
 from __future__ import annotations
@@ -39,7 +41,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from backuper import rar_runner
@@ -52,15 +54,13 @@ from backuper.config import (
 )
 from backuper.errors import EpochError
 from backuper.models import (
-    ENCRYPTION_DATA,
-    MANIFEST_SIGNATURE_MEMBER,
     Manifest,
     Snapshot,
 )
 
 # The crypto layer is imported defensively (see backuper.config): without
 # it, key-bearing embedded configs still compare via None ids (guaranteed
-# mismatch) and only signature verification is unavailable.
+# mismatch).
 try:
     from backuper import crypto as _crypto
 except ImportError:  # pragma: no cover - exercised without the layer
@@ -85,7 +85,6 @@ _ASPECT_NAMES: tuple[str, ...] = (
     "lock_check_extensions",
     "compression",
     "recipient_public_key",
-    "signing_public_key",
 )
 
 
@@ -173,15 +172,35 @@ def epoch_archives(epoch_dir: Path) -> list[Path]:
     return sorted(rars, key=lambda p: p.name)
 
 
+def is_full_name(name: str) -> bool:
+    """True if ``name`` is an epoch full archive name (``*_full.rar``)."""
+    return name.endswith("_full.rar")
+
+
 def epoch_full(epoch_dir: Path) -> Path:
-    """Return the epoch's single ``*_full.rar`` archive."""
-    fulls = [p for p in epoch_archives(epoch_dir) if p.name.endswith("_full.rar")]
-    if not fulls:
+    """Return the epoch's single ``*_full.rar`` archive.
+
+    Strict: a full-less epoch is an :class:`EpochError` (use
+    :func:`epoch_full_or_none` where a missing full is tolerated).
+    """
+    full = epoch_full_or_none(epoch_dir)
+    if full is None:
         raise EpochError(f"epoch {epoch_dir.name} has no full archive")
+    return full
+
+
+def epoch_full_or_none(epoch_dir: Path) -> Path | None:
+    """Return the epoch's single ``*_full.rar`` archive, or None when absent.
+
+    A full-less epoch returns None (the diff chain may continue from a diff
+    archive: restoring the epoch then requires its full archive). Multiple
+    full archives stay an :class:`EpochError`.
+    """
+    fulls = [p for p in epoch_archives(epoch_dir) if is_full_name(p.name)]
     if len(fulls) > 1:
         names = ", ".join(p.name for p in fulls)
         raise EpochError(f"epoch {epoch_dir.name} has multiple full archives: {names}")
-    return fulls[0]
+    return fulls[0] if fulls else None
 
 
 def tip_archive(epoch_dir: Path) -> Path:
@@ -216,91 +235,22 @@ def _reason(exc: BaseException) -> str:
 def load_manifest(
     runner: rar_runner.RarRunner,
     archive: Path,
-    *,
-    trusted_signing_pem: bytes | None = None,
-    require_signature: bool = False,
 ) -> Manifest:
     """Read and parse ``.backup/manifest.json`` from the archive.
 
-    For an ENCRYPTED manifest (``encryption == ENCRYPTION_DATA``) the
-    detached signature member ``.backup/manifest.json.sig`` is read
-    (passwordless -- service members are open) and, when a trusted
-    signing PUBLIC key is supplied, verified against it over the exact
-    manifest member bytes (raising :class:`EpochError` on a missing,
-    malformed or non-verifying signature). Legacy manifests (``encryption
-    is None``) are never signature-checked and a stray ``.sig`` member is
-    simply ignored.
-
-    ``trusted_signing_pem``: the config-pinned Ed25519 public PEM (never
-    the trusted signing key from the external file).
-
-    ``require_signature``: when True, an encrypted manifest WITHOUT a
-    trusted key is already an error (verifiers that must fail closed).
+    The member is stored open (service members are never encrypted), so the
+    read never carries a password. Manifests are not signed: a legacy
+    ``.backup/manifest.json.sig`` member is neither required nor read, and a
+    legacy ``signing_key_id`` field is silently ignored by
+    :meth:`Manifest.from_json`.
     """
     try:
         raw = read_service_member(runner, archive, _MANIFEST_MEMBER)
         data = json.loads(raw)
-        manifest = Manifest.from_json(data)
+        return Manifest.from_json(data)
     except Exception as exc:  # noqa: BLE001 — any read/parse failure is an EpochError
         raise EpochError(
             f"manifest of {archive.name} is unreadable: {_reason(exc)}") from exc
-
-    if manifest.encryption == ENCRYPTION_DATA:
-        if require_signature and trusted_signing_pem is None:
-            raise EpochError(
-                f"manifest of {archive.name} is encrypted but no trusted signing "
-                f"key was provided to verify its mandatory signature")
-        if trusted_signing_pem is not None:
-            if _crypto is None:  # pragma: no cover - offered only with crypto
-                raise EpochError(
-                    f"manifest of {archive.name} is encrypted but the crypto "
-                    f"layer is unavailable for signature verification")
-            try:
-                sig_bytes = read_service_member(
-                    runner, archive, MANIFEST_SIGNATURE_MEMBER)
-            except Exception as exc:  # noqa: BLE001 — absence is a failure
-                raise EpochError(
-                    f"encrypted manifest of {archive.name} requires service member "
-                    f"{MANIFEST_SIGNATURE_MEMBER}, which is missing or unreadable: "
-                    f"{_reason(exc)}") from exc
-            _verify_manifest_signature(raw, sig_bytes, trusted_signing_pem,
-                                       archive_name=archive.name)
-    return manifest
-
-
-def _verify_manifest_signature(
-    manifest_bytes: bytes,
-    sig_bytes: bytes,
-    trusted_signing_pem: bytes,
-    *,
-    archive_name: str = "",
-) -> None:
-    """Verify the detached manifest signature against the trusted signing key.
-
-    ``sig_bytes`` is the raw ``.backup/manifest.json.sig`` member content
-    (a :class:`backuper.crypto.Signature` JSON); the signature covers EXACT
-    ``manifest_bytes``. Delegates to
-    :func:`backuper.crypto.verify_bytes` via ``Signature.from_json``;
-    every failure (malformed member, foreign key, bad signature) is
-    wrapped into :class:`EpochError` -- the chain layer's uniform error
-    surface. Messages carry key ids/fingerprints only, never key material.
-    """
-    subject = f"manifest of {archive_name}" if archive_name else "manifest"
-    if _crypto is None:  # pragma: no cover - guarded by the caller
-        raise EpochError(
-            f"{subject} signature cannot be verified: the crypto layer is unavailable")
-    try:
-        sig_raw = sig_bytes.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise EpochError(f"{subject} signature member is not valid UTF-8") from exc
-    try:
-        sig = _crypto.Signature.from_json(sig_raw)
-    except Exception as exc:  # noqa: BLE001 — malformed sig data is an EpochError
-        raise EpochError(f"{subject} signature member is unreadable: {_reason(exc)}") from exc
-    try:
-        _crypto.verify_bytes(trusted_signing_pem, manifest_bytes, sig)
-    except _crypto.CryptoError as exc:
-        raise EpochError(f"{subject} signature verification failed: {exc}") from exc
 
 
 def load_snapshot(runner: rar_runner.RarRunner, archive: Path) -> Snapshot:
@@ -335,46 +285,52 @@ class BaseInfo:
     manifest: Manifest
     snapshot: Snapshot
     config_bytes: bytes    # embedded config.yaml raw bytes (the operative config for a diff run)
+    notes: list[str] = field(default_factory=list)  # tolerated chain deviations (warn, don't fail)
 
 
 def check_base_archive(
     runner: rar_runner.RarRunner,
     archive: Path,
-    *,
-    trusted_signing_pem: bytes | None = None,
-    require_signature: bool = False,
 ) -> BaseInfo:
     """Validate that ``archive`` is a usable base for a diff run.
 
     Checks, in order, every failure raising :class:`EpochError`:
 
     1. the archive file exists,
-    2. its manifest parses (see :func:`load_manifest`: the signature of an
-       encrypted manifest is verified when ``trusted_signing_pem`` is
-       given, and ``require_signature`` makes a missing trusted key a
-       failure),
+    2. its manifest parses (see :func:`load_manifest`),
     3. its files.json parses,
     4. its embedded config is readable,
     5. the manifest's ``previous_filename`` (when not None) names an
        existing ``.rar`` in the same directory (chain sanity for the
        base itself).
+
+    A missing previous FULL archive is tolerated instead of failing: the
+    epoch's full was deleted/moved away and the diff chain continues
+    without it (restoring the epoch then requires that full archive). The
+    deviation is collected in :attr:`BaseInfo.notes` for the caller to
+    warn about; a missing previous DIFF archive stays an error.
     """
     archive = Path(archive)
     if not archive.is_file():
         raise EpochError(f"{archive} is missing")
-    manifest = load_manifest(
-        runner, archive,
-        trusted_signing_pem=trusted_signing_pem, require_signature=require_signature)
+    manifest = load_manifest(runner, archive)
     snapshot = load_snapshot(runner, archive)
     config_bytes = load_embedded_config(runner, archive)
+    notes: list[str] = []
     prev = manifest.previous_filename
     if prev is not None:
         prev_path = archive.parent / prev
         if not prev_path.is_file():
-            raise EpochError(
-                f"previous archive {prev} referenced by {archive.name} is missing")
+            if is_full_name(prev):
+                notes.append(
+                    f"previous archive {prev} referenced by {archive.name} is missing "
+                    f"(the epoch's full archive)")
+            else:
+                raise EpochError(
+                    f"previous archive {prev} referenced by {archive.name} is missing")
     return BaseInfo(
-        archive=archive, manifest=manifest, snapshot=snapshot, config_bytes=config_bytes)
+        archive=archive, manifest=manifest, snapshot=snapshot, config_bytes=config_bytes,
+        notes=notes)
 
 
 # ---------------------------------------------------------------------------
@@ -390,7 +346,6 @@ _EmbeddedKey = tuple[
     tuple[str, ...] | None,           # lock_check_extensions
     int | None,                       # compression
     str | None,                       # recipient key id
-    str | None,                       # signing key id
 ]
 
 
@@ -428,18 +383,19 @@ def _embedded_key_id(value: object) -> str | None:
     return _crypto.key_id_for_public(public)
 
 
-def _embedded_semantic_key(data: object, embedded_signing_key_id: str | None = None) -> _EmbeddedKey:
+def _embedded_semantic_key(data: object) -> _EmbeddedKey:
     """Mirror :func:`backuper.config.semantic_key` for a raw YAML dict.
 
     Applies the same normalization ``load_config`` applies, then sorts
     exactly as ``semantic_key`` does. Missing keys fall back to the same
-    defaults as ``load_config`` (no excludes, compression 3, no keys). A
+    defaults as ``load_config`` (no excludes, compression 3, no key). A
     non-mapping payload yields all-None sentinels (everything differs);
-    the two key aspects are the embedded PEMs' key ids (see
-    :func:`_embedded_key_id`).
+    the key aspect is the embedded PEM's key id (see
+    :func:`_embedded_key_id`). A legacy inline ``signing_public_key`` is
+    simply not read (signing is gone), so it never affects the comparison.
     """
     if not isinstance(data, dict):
-        return (None, None, None, None, None, None, None)
+        return (None, None, None, None, None, None)
 
     raw_source = data.get("source")
     if isinstance(raw_source, str) and raw_source.strip():
@@ -458,15 +414,11 @@ def _embedded_semantic_key(data: object, embedded_signing_key_id: str | None = N
         compression_key = raw_compression
 
     recipient_id = _embedded_key_id(data.get("recipient_public_key"))
-    # signing key id comes only from the externally supplied value (manifest);
-    # config.yaml no longer carries signing_public_key.
-    signing_id = embedded_signing_key_id
 
-    return (source_key, exts, dirs, locks, compression_key, recipient_id, signing_id)
+    return (source_key, exts, dirs, locks, compression_key, recipient_id)
 
 
-def config_mismatch_warning(job_cfg: Config, embedded_bytes: bytes, *,
-                            embedded_signing_key_id: str | None = None) -> str | None:
+def config_mismatch_warning(job_cfg: Config, embedded_bytes: bytes) -> str | None:
     """Compare the job config against the archive's embedded config.
 
     Returns ``None`` when the semantics are equal. Raw bytes are never
@@ -488,11 +440,12 @@ def config_mismatch_warning(job_cfg: Config, embedded_bytes: bytes, *,
                 "using the archive config as-is")
 
     job_key = semantic_key(job_cfg)
-    embedded_key = _embedded_semantic_key(data, embedded_signing_key_id)
+    embedded_key = _embedded_semantic_key(data)
     if embedded_key == job_key:
         return None
     differing = [
-        name for name, job_val, emb_val in zip(_ASPECT_NAMES, job_key, embedded_key, strict=True)
+        name for name, job_val, emb_val in zip(
+            _ASPECT_NAMES, job_key, embedded_key, strict=False)
         if job_val != emb_val
     ]
     return (f"warning: job config differs from the last archive's config "

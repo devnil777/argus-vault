@@ -1,15 +1,16 @@
 """End-to-end tests for per-archive encryption (real Rar.exe, full flow).
 
-Covers the create-side integration inside ``create_archive``:
-ciphered user content (content step), OPEN ``.backup/`` metadata, the
-manifest encryption envelope + detached signature member, the password
-transport through ``password_for_rar`` + ``extract_archive_password``,
-and the byte-identical legacy behaviour when the job config carries no
-keys. Secrets are asserted absent from everything the runs print.
+Covers the create-side integration inside ``create_archive``: ciphered user
+content (content step), OPEN ``.backup/`` metadata, the manifest encryption
+envelope (no signature member any more), the password transport through
+``password_for_rar`` + ``extract_archive_password``, the inertness of legacy
+``signing_*.pem`` files and the byte-identical legacy behaviour when the job
+config carries no keys. Secrets are asserted absent from everything printed.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 
@@ -19,7 +20,7 @@ from conftest import stored_files
 
 from backuper import crypto, rar_runner, runner
 from backuper.errors import ConfigError, EpochError
-from backuper.models import ENCRYPTION_DATA, MANIFEST_SIGNATURE_MEMBER
+from backuper.models import ENCRYPTION_DATA, LEGACY_MANIFEST_SIGNATURE_MEMBER
 
 pytestmark = pytest.mark.skipif(conftest.RAR_PATH is None, reason="Rar.exe not found")
 
@@ -34,19 +35,16 @@ _needs_crypto = pytest.mark.skipif(not _HAS_CRYPTO,
 
 
 # ---------------------------------------------------------------------------
-# helpers (session-cached keypairs: RSA-3072 generation is CPU-heavy)
+# helpers (session-cached keypair: RSA-3072 generation is CPU-heavy)
 # ---------------------------------------------------------------------------
 
 _KEYS_CACHE: dict = {}
 
 
-def gen_keypairs():
-    """Generate both keypairs once per session."""
+def gen_keys():
+    """Generate the RSA recipient keypair once per session."""
     if "keys" not in _KEYS_CACHE:
-        rec_priv, rec_pub, rec_id = crypto.generate_recipient_keypair()
-        sig_priv, sig_pub, sig_id = crypto.generate_signing_keypair()
-        _KEYS_CACHE["keys"] = (rec_priv, rec_pub, rec_id,
-                               sig_priv, sig_pub, sig_id)
+        _KEYS_CACHE["keys"] = crypto.generate_recipient_keypair()
     return _KEYS_CACHE["keys"]
 
 
@@ -56,31 +54,21 @@ def _pem_block(pem: bytes) -> str:
 
 
 def make_encrypted_job(job: conftest.Job) -> tuple:
-    """Rewrite the job's config with the public keys + write both PRIVATE PEMs.
+    """Rewrite the job config with the public key + write the private PEM.
 
-    Returns ``(rec_priv, rec_pub, rec_id, sig_priv, sig_pub, sig_id)``.
-    The private files live next to config.yaml exactly as the keygen flow
-    would place them; the recipient private file is only needed to exercise
-    the ``password``/extract path.
+    Returns ``(rec_priv, rec_pub, rec_id)``.
     """
-    rec_priv, rec_pub, rec_id, sig_priv, sig_pub, sig_id = gen_keypairs()
+    rec_priv, rec_pub, rec_id = gen_keys()
     job.write_config(
         f"source: {job.src.as_posix()}\n"
         "exclude_extensions: ['.tmp']\n"
         f"recipient_public_key: |\n{_pem_block(rec_pub)}\n"
 )
     (job.dir / "recipient_private.pem").write_bytes(rec_priv)
-    (job.dir / "signing_private.pem").write_bytes(sig_priv)
-    (job.dir / "signing_public.pem").write_bytes(sig_pub)
-    return rec_priv, rec_pub, rec_id, sig_priv, sig_pub, sig_id
+    return rec_priv, rec_pub, rec_id
 
 
-def _sig_of(job: conftest.Job, archive, sig_pub: bytes) -> crypto.Signature:
-    raw = rar_runner.read_service_member(job.rar, archive, MANIFEST_SIGNATURE_MEMBER)
-    return crypto.Signature.from_json(json.loads(raw.decode("utf-8")))
-
-
-def _assert_open_metadata(job: conftest.Job, archive, *, rec_id: str, sig_id: str) -> bytes:
+def _assert_open_metadata(job: conftest.Job, archive, *, rec_id: str) -> bytes:
     """All service members must read WITHOUT a password; envelope checked."""
     raw_manifest = rar_runner.read_service_member(
         job.rar, archive, ".backup/manifest.json")
@@ -89,10 +77,12 @@ def _assert_open_metadata(job: conftest.Job, archive, *, rec_id: str, sig_id: st
     assert data["wrapped_keys"], "wrapped_keys must be present"
     assert data["wrapped_keys"][0]["recipient_key_id"] == rec_id
     assert data["wrapped_keys"][0]["algorithm"] == "RSA-OAEP-SHA256"
-    assert data["signing_key_id"] == sig_id
-    # the other service members stay open as well
+    # signing is gone: neither the field nor the detached member exists
+    assert "signing_key_id" not in data
     rar_runner.read_service_member(job.rar, archive, ".backup/files.json")
     rar_runner.read_service_member(job.rar, archive, ".backup/config.yaml")
+    files, _folders = stored_files(job, archive)
+    assert LEGACY_MANIFEST_SIGNATURE_MEMBER not in files
     return raw_manifest
 
 
@@ -102,26 +92,18 @@ def _assert_open_metadata(job: conftest.Job, archive, *, rec_id: str, sig_id: st
 
 @_needs_crypto
 def test_encrypted_full_and_diff_e2e(job, capsys):
-    rec_priv, rec_pub, rec_id, sig_priv, sig_pub, sig_id = make_encrypted_job(job)
+    rec_priv, _rec_pub, rec_id = make_encrypted_job(job)
     job.make_source(readme="hello world", **{"sub/data.bin": bytes(range(256))})
 
     assert runner.cmd_full(job.dir, None, progress=False) == 0
     full = job.full_archive()
 
-    # readable metadata + envelope
-    raw_manifest = _assert_open_metadata(job, full, rec_id=rec_id, sig_id=sig_id)
-    # detached signature over the EXACT manifest bytes, verified with the
-    # PUBLIC signing key straight from the config text
-    sig = _sig_of(job, full, sig_pub)
-    crypto.verify_bytes(sig_pub, raw_manifest, sig)
-
-    # the sig member is staged like any other service member
+    raw_manifest = _assert_open_metadata(job, full, rec_id=rec_id)
     files, _folders = stored_files(job, full)
-    assert MANIFEST_SIGNATURE_MEMBER in files
     assert "readme" in files and "sub/data.bin" in files
 
     # wrapped key round-trip: unwrap with the recipient private key and get
-    # byte-identical RAR password out of the wave-1 extractor helper
+    # the byte-identical RAR password out of the extractor helper
     dek = crypto.unwrap_key(
         rec_priv, crypto.WrappedKey.from_json(json.loads(raw_manifest.decode(
             "utf-8"))["wrapped_keys"][0]))
@@ -140,19 +122,20 @@ def test_encrypted_full_and_diff_e2e(job, capsys):
     (job.src / "new.bin").write_bytes(b"added later")
     assert runner.cmd_diff(job.dir, None, None, progress=False) == 0
     diff = job.tip()
-    raw_diff_manifest = _assert_open_metadata(
-        job, diff, rec_id=rec_id, sig_id=sig_id)
-    crypto.verify_bytes(sig_pub, raw_diff_manifest, _sig_of(job, diff, sig_pub))
+    _assert_open_metadata(job, diff, rec_id=rec_id)
     diff_password = runner.extract_archive_password(
         diff, recipient_private_key_path=str(job.dir / "recipient_private.pem"))
     assert rar_runner.test_archive(job.rar, diff, password=diff_password) == 0
+
+    # the whole epoch verifies with the key sitting next to config.yaml
+    assert runner.cmd_verify(job.dir, None, chain_mode=True, fix=False,
+                             rar_path=None) == 0
 
     # no password / private key material leaked into ANY captured output
     captured = capsys.readouterr()
     everything = captured.out + captured.err
     assert password.decode("ascii") not in everything
     assert diff_password.decode("ascii") not in everything
-    assert sig_priv.decode("ascii").strip() not in everything
     assert rec_priv.decode("ascii").strip() not in everything
     assert "PRIVATE KEY" not in everything
 
@@ -164,12 +147,12 @@ def test_encrypted_full_and_diff_e2e(job, capsys):
 
 
 # ---------------------------------------------------------------------------
-# deletes-only diff: metadata-only archive still carries a valid signature
+# deletes-only diff: metadata-only archive, no signature member
 # ---------------------------------------------------------------------------
 
 @_needs_crypto
 def test_encrypted_deletes_only_diff_e2e(job):
-    _rec_priv, rec_pub, rec_id, _sig_priv, sig_pub, sig_id = make_encrypted_job(job)
+    _rec_priv, _rec_pub, rec_id = make_encrypted_job(job)
     job.make_source(**{"a.txt": "one", "b.txt": "two"})
 
     assert runner.cmd_full(job.dir, None, progress=False) == 0
@@ -178,23 +161,20 @@ def test_encrypted_deletes_only_diff_e2e(job):
     diff = job.tip()
 
     files, _folders = stored_files(job, diff)
-    # zero user files, only the (open) service members + the sig member
+    # zero user files, only the (open) service members -- no .sig member
     assert set(files) == {
         ".backup/manifest.json", ".backup/files.json", ".backup/config.yaml",
         ".backup/delete_files.txt", ".backup/delete_dirs.txt",
-        MANIFEST_SIGNATURE_MEMBER,
     }
     assert member_delete_lists(job, diff) == ["a.txt"]
 
-    raw_manifest = _assert_open_metadata(job, diff, rec_id=rec_id, sig_id=sig_id)
-    crypto.verify_bytes(sig_pub, raw_manifest, _sig_of(job, diff, sig_pub))
+    _assert_open_metadata(job, diff, rec_id=rec_id)
 
     password = runner.extract_archive_password(
         diff, recipient_private_key_path=str(job.dir / "recipient_private.pem"))
     assert rar_runner.test_archive(job.rar, diff, password=password) == 0
     # BY DESIGN the deletes-only archive stores NO encrypted member (no
-    # content step): testing without a password therefore succeeds too --
-    # the manifest still carries the envelope + valid signature.
+    # content step): testing without a password therefore succeeds too.
     assert rar_runner.test_archive(job.rar, diff, password=None) == 0
 
 
@@ -205,55 +185,68 @@ def member_delete_lists(job: conftest.Job, archive) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
-# missing / mismatched signing key: clear ConfigError, no archive produced
+# the encrypting machine needs NO private keys at all
 # ---------------------------------------------------------------------------
 
 @_needs_crypto
-def test_encrypted_missing_signing_key_fails_full(job):
-    rec_priv, rec_pub, _rec_id, sig_priv, sig_pub, _sig_id = gen_keypairs()
-    job.write_config(
-        f"source: {job.src.as_posix()}\n"
-        "exclude_extensions: ['.tmp']\n"
-        f"recipient_public_key: |\n{_pem_block(rec_pub)}\n"
-)
-    (job.dir / "recipient_private.pem").write_bytes(rec_priv)   # but NOT signing
-    (job.dir / "signing_public.pem").write_bytes(sig_pub)
+def test_create_needs_only_the_public_key(job, capsys):
+    """Everything (full + diff) is created with just recipient_public_key."""
+    _rec_priv, _rec_pub, rec_id = make_encrypted_job(job)
+    (job.dir / "recipient_private.pem").unlink()          # no private key here
     job.make_source(some_file="content")
 
-    with pytest.raises(ConfigError) as ei:
-        runner.cmd_full(job.dir, None, progress=False)
-    assert "signing private key" in str(ei.value)
-    assert "signing_private.pem" in str(ei.value)
-    assert ei.value.exit_code == 5
-    # no half-written archive, no failed-run log claiming a RAR problem
-    assert list(job.dir.glob("**/*.rar")) == []
-    assert list(job.dir.glob("**/*.rar.tmp")) == []
+    assert runner.cmd_full(job.dir, None, progress=False) == 0
+    _assert_open_metadata(job, job.full_archive(), rec_id=rec_id)
+
+    (job.src / "some_file").write_bytes(b"changed")
+    assert runner.cmd_diff(job.dir, None, None, progress=False) == 0
+    _assert_open_metadata(job, job.tip(), rec_id=rec_id)
+
+    # verify cannot unlock without the key: per-archive failure, exit 3
+    assert runner.cmd_verify(job.dir, None, chain_mode=True, fix=False,
+                             rar_path=None) == 3
+    err = capsys.readouterr().err.lower()
+    assert RECIPIENT_HINT in err
 
 
-@_needs_crypto
-def test_encrypted_mismatched_signing_key_fails_full(job):
-    _rec_priv, rec_pub, _r, sig_priv, sig_pub, _s = gen_keypairs()
-    # a fresh, DIFFERENT Ed25519 private key (the cached pair matches config)
-    _o1, _o2, _o3 = crypto.generate_signing_keypair()
-    other_sig_priv, _o5, _o6 = crypto.generate_signing_keypair()
-    job.write_config(
-        f"source: {job.src.as_posix()}\n"
-        "exclude_extensions: ['.tmp']\n"
-        f"recipient_public_key: |\n{_pem_block(rec_pub)}\n"
-)
-    (job.dir / "signing_private.pem").write_bytes(other_sig_priv)
-    (job.dir / "signing_public.pem").write_bytes(sig_pub)
-    job.make_source(some_file="content")
-
-    with pytest.raises(ConfigError) as ei:
-        runner.cmd_full(job.dir, None, progress=False)
-    assert "does not match" in str(ei.value)
-    assert ei.value.exit_code == 5
-    assert list(job.dir.glob("**/*.rar")) == []
+RECIPIENT_HINT = "recipient private key"
 
 
 # ---------------------------------------------------------------------------
-# legacy behaviour byte-for-byte: no keys -> no envelope, no sig, no -p
+# legacy signing material is inert and never touched
+# ---------------------------------------------------------------------------
+
+@_needs_crypto
+def test_legacy_signing_files_are_ignored(job, capsys):
+    rec_priv, _rec_pub, rec_id = make_encrypted_job(job)
+    garbage_priv = b"-----BEGIN PRIVATE KEY-----\nlegacy\n"
+    garbage_pub = b"-----BEGIN PUBLIC KEY-----\nlegacy\n"
+    (job.dir / "signing_private.pem").write_bytes(garbage_priv)
+    (job.dir / "signing_public.pem").write_bytes(garbage_pub)
+    job.make_source(some_file="content")
+
+    assert runner.cmd_full(job.dir, None, progress=False) == 0
+    _assert_open_metadata(job, job.full_archive(), rec_id=rec_id)
+    (job.src / "some_file").write_bytes(b"changed")
+    assert runner.cmd_diff(job.dir, None, None, progress=False) == 0
+    assert runner.cmd_verify(job.dir, None, chain_mode=True, fix=False,
+                             rar_path=None) == 0
+
+    # untouched, and nothing mentioned them
+    assert (job.dir / "signing_private.pem").read_bytes() == garbage_priv
+    assert (job.dir / "signing_public.pem").read_bytes() == garbage_pub
+    captured = capsys.readouterr()
+    everything = (captured.out + captured.err).lower()
+    for phrase in ("signing key", "signing_private.pem", "signing_public.pem",
+                   "signing private key"):
+        assert phrase not in everything
+    # the private key file is never embedded into an archive
+    assert rec_priv.decode("ascii").strip() not in (
+        captured.out + captured.err)
+
+
+# ---------------------------------------------------------------------------
+# legacy behaviour byte-for-byte: no keys -> no envelope, no -p
 # ---------------------------------------------------------------------------
 
 @_needs_crypto
@@ -266,30 +259,35 @@ def test_legacy_job_without_keys_stays_unencrypted(job):
     man = job.manifest_of(full)
     assert man.encryption is None
     assert man.wrapped_keys is None
-    assert man.signing_key_id is None
+    assert not hasattr(man, "signing_key_id")
 
     files, _folders = stored_files(job, full)
-    assert MANIFEST_SIGNATURE_MEMBER not in files
+    assert LEGACY_MANIFEST_SIGNATURE_MEMBER not in files
     assert "plain" in files
 
     # unencrypted content tests fine WITHOUT any password
     assert rar_runner.test_archive(job.rar, full, password=None) == 0
 
-    # the wave-1 extractor refuses an unencrypted archive
+    # the extractor refuses an unencrypted archive
     with pytest.raises(ConfigError) as ei:
         runner.extract_archive_password(full)
     assert "not encrypted" in str(ei.value)
 
 
 # ---------------------------------------------------------------------------
-# diff trust gate: a forged/substituted tip manifest fails the diff BEFORE
-# any new archive is written (signature verified against the job config's
-# trusted signing key, not the manifest's own informational key field)
+# a substituted tip (different recipient key) stops the diff BEFORE writing
 # ---------------------------------------------------------------------------
 
 @_needs_crypto
-def test_encrypted_diff_forged_tip_fails_before_writing(job, tmp_path):
-    rec_priv, _rec_pub, _rec_id, _sig_priv, _sig_pub, _sig_id = make_encrypted_job(job)
+def test_encrypted_diff_tampered_tip_config_fails_before_writing(job, tmp_path):
+    """The epoch's embedded key is the trust anchor: swapping it fails closed.
+
+    With manifest signatures gone, the one thing that still ties a new diff
+    to the existing epoch is the recipient key embedded in the previous
+    archive's config. Rebuilding the tip with a foreign key must abort the
+    diff before any archive is written.
+    """
+    rec_priv, _rec_pub, _rec_id = make_encrypted_job(job)
     job.make_source(readme="hello world", **{"sub/data.bin": bytes(range(256))})
 
     assert runner.cmd_full(job.dir, None, progress=False) == 0
@@ -297,25 +295,28 @@ def test_encrypted_diff_forged_tip_fails_before_writing(job, tmp_path):
     epoch_dir = tip.parent
     before = sorted(p.name for p in epoch_dir.iterdir())
 
-    # Forge the tip: the exact original OPEN members, but the detached
-    # signature is produced by a FOREIGN signing key. The encrypted content
-    # step is rebuilt with the SAME DEK so the forgery is otherwise sound.
-    f_priv, _f_pub, _f_id = crypto.generate_signing_keypair()
     raw_manifest = rar_runner.read_service_member(job.rar, tip, ".backup/manifest.json")
     manifest_json = json.loads(raw_manifest.decode("utf-8"))
     dek = crypto.unwrap_key(
         rec_priv, crypto.WrappedKey.from_json(manifest_json["wrapped_keys"][0]))
     password = crypto.password_for_rar(dek)
 
+    # embedded config re-pinned to a FOREIGN recipient public key
+    _f_priv, f_pub, f_id = crypto.generate_recipient_keypair()
+    foreign_config = (
+        f"source: {job.src.as_posix()}\n"
+        "exclude_extensions: ['.tmp']\n"
+        f"recipient_public_key: |\n{_pem_block(f_pub)}\n"
+    ).encode()
+    manifest_json["config_sha256"] = hashlib.sha256(foreign_config).hexdigest()
+    forged_manifest = json.dumps(manifest_json).encode("utf-8")
+
     svc_stage = tmp_path / "forge_svc"
     svc = {
-        ".backup/manifest.json": raw_manifest,
+        ".backup/manifest.json": forged_manifest,
         ".backup/files.json": rar_runner.read_service_member(
             job.rar, tip, ".backup/files.json"),
-        ".backup/config.yaml": rar_runner.read_service_member(
-            job.rar, tip, ".backup/config.yaml"),
-        MANIFEST_SIGNATURE_MEMBER: json.dumps(
-            crypto.sign_bytes(f_priv, raw_manifest).to_json()).encode("ascii"),
+        ".backup/config.yaml": foreign_config,
     }
     for rel, data in svc.items():
         p = svc_stage / rel
@@ -334,8 +335,8 @@ def test_encrypted_diff_forged_tip_fails_before_writing(job, tmp_path):
                                  final=True, compression=0, password=password)
     assert res.ok, res.stdout() + res.stderr()
 
-    with pytest.raises(EpochError, match="signature verification failed"):
+    with pytest.raises(EpochError, match="recipient key mismatch") as ei:
         runner.cmd_diff(job.dir, None, None, progress=False)
-    # the trust gate fired before anything was written: no diff archive,
-    # no failed/nothing log, no temp artifacts
+    assert f_id in str(ei.value)
+    # the gate fired before anything was written: no diff archive, no temp
     assert sorted(p.name for p in epoch_dir.iterdir()) == before

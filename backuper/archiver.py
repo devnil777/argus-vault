@@ -22,9 +22,8 @@ Flow of :func:`create_archive` (every failure mode per task.md):
 Encryption (``CreateSpec.dek`` set): the readable ``.backup/`` metadata
 stays OPEN (step 1 is never password-protected); the user-file content
 step runs with the RAR password derived from the DEK; the manifest gains
-the ``encryption``/``wrapped_keys``/``signing_key_id`` envelope
-envelope and is signed over its EXACT staged bytes, with the detached
-``.backup/manifest.json.sig`` member staged alongside it. The password
+the ``encryption``/``wrapped_keys`` envelope (the per-archive DEK wrapped
+to the recipient RSA public key) and nothing is signed. The password
 never travels in argv (bare ``-p`` + stdin) and never appears in logs
 (``rar_runner.redact`` scrubs anything that echoes a cmd list).
 
@@ -51,7 +50,6 @@ from backuper.config import Config
 from backuper.errors import EpochError, RarError, VerificationError
 from backuper.models import (
     ENCRYPTION_DATA,
-    MANIFEST_SIGNATURE_MEMBER,
     Manifest,
     Snapshot,
     json_bytes,
@@ -125,11 +123,10 @@ class CreateSpec:
     files_to_add: list[str] = field(default_factory=list)   # non-skipped fn list (forward slashes)
     empty_dirs_to_add: list[str] = field(default_factory=list)  # LEAF empty dirs to store
     warnings: list[str] = field(default_factory=list)       # scan warnings to record in the log
-    # --- encryption envelope; dek + signing_private_pem are BOTH set or
-    # BOTH None (None/None == the legacy unencrypted behaviour) --------------
-    config: Config | None = None   # operative config; source of the PUBLIC keys in the envelope
+    # --- encryption envelope; dek is set iff the archive is encrypted
+    # (None == the legacy unencrypted behaviour) ---------------------------
+    config: Config | None = None   # operative config; source of the PUBLIC key in the envelope
     dek: bytes | None = field(default=None, repr=False)     # raw 32-byte per-archive DEK (secret)
-    signing_private_pem: bytes | None = field(default=None, repr=False)  # Ed25519 PEM (secret)
 
 
 @dataclass
@@ -406,9 +403,6 @@ def cross_check(
         expected_files[fn] = entry.sz
 
     members = SERVICE_MEMBERS_DIFF if spec.archive_type == "diff" else SERVICE_MEMBERS_FULL
-    if spec.dek is not None:
-        # encrypted archives stage the detached manifest signature too
-        members = members + [MANIFEST_SIGNATURE_MEMBER]
     svc: dict[str, bytes] = {}
     for member in members:
         if member not in svc_bytes:
@@ -452,23 +446,18 @@ def create_archive(runner: RarRunner, spec: CreateSpec, *, progress: bool) -> Cr
     if spec.archive_type not in ("full", "diff"):
         raise ValueError(f"invalid archive_type {spec.archive_type!r}")
 
-    # Encryption invariant: either both secrets are set or none is.
+    # Encryption invariant: a DEK is present iff the archive is encrypted.
     # Encrypted == readable metadata stays open, user data gets the RAR
-    # password derived from the DEK, and the manifest is signed.
+    # password derived from the DEK, and the manifest carries the wrapped-key
+    # envelope (nothing is signed).
     dek = spec.dek
     encrypted = dek is not None
-    if encrypted != (spec.signing_private_pem is not None):
-        raise ValueError(
-            "invalid CreateSpec: dek and signing_private_pem must be set "
-            "together, or both None")
     password: bytes | None = None
     if encrypted:
-        if (spec.config is None
-                or not spec.config.recipient_public_pem
-                or not spec.config.signing_public_pem):
+        if spec.config is None or not spec.config.recipient_public_pem:
             raise ValueError(
                 "invalid CreateSpec: an encrypted archive requires the "
-                "config's public encryption keys")
+                "config's recipient public key")
         password = crypto.password_for_rar(dek)   # 64-char hex ASCII, once
 
     os.makedirs(spec.epoch_dir, exist_ok=True)
@@ -502,9 +491,8 @@ def create_archive(runner: RarRunner, spec: CreateSpec, *, progress: bool) -> Cr
         print(f"staging service data ({len(spec.snapshot.files)} entries) ...",
               flush=True)
         t_stage = time.monotonic()
-        # The manifest bytes are FINAL before signing: the detached
-        # signature covers EXACTLY these staged bytes (no re-serialization).
-        manifest_json = json_bytes(spec.manifest.to_json())
+        # Serialize the manifest exactly once: the envelope fields are set
+        # first, then the bytes are staged as-is (no re-serialization).
         if encrypted:
             # Readable envelope in the OPEN manifest; the DEK itself only
             # travels wrapped (never the bare password, never the bytes).
@@ -512,9 +500,7 @@ def create_archive(runner: RarRunner, spec: CreateSpec, *, progress: bool) -> Cr
             wrapped = crypto.wrap_key(
                 spec.config.recipient_public_pem.encode("ascii"), dek)
             spec.manifest.wrapped_keys = [wrapped.to_json()]
-            spec.manifest.signing_key_id = spec.config.signing_key_id
-            manifest_json = json_bytes(spec.manifest.to_json())
-            sig = crypto.sign_bytes(spec.signing_private_pem, manifest_json)
+        manifest_json = json_bytes(spec.manifest.to_json())
         svc_bytes: dict[str, bytes] = {
             ".backup/manifest.json": manifest_json,
             # compact: the pretty encoder is pure Python and stalls for minutes
@@ -527,11 +513,7 @@ def create_archive(runner: RarRunner, spec: CreateSpec, *, progress: bool) -> Cr
             members = list(SERVICE_MEMBERS_DIFF)
             svc_bytes[".backup/delete_files.txt"] = _delete_list_bytes(spec.delete_files)
             svc_bytes[".backup/delete_dirs.txt"] = _delete_list_bytes(spec.delete_dirs)
-        # SERVICE_MEMBERS_* stay untouched (other code imports them); the
-        # signature piggybacks as an extra staged service member.
-        if encrypted:
-            svc_bytes[MANIFEST_SIGNATURE_MEMBER] = json_bytes(sig.to_json())
-            members.append(MANIFEST_SIGNATURE_MEMBER)
+        # SERVICE_MEMBERS_* stay untouched (other code imports them).
         backup_dir = staging / ".backup"
         backup_dir.mkdir()
         for member, data in svc_bytes.items():
@@ -707,7 +689,7 @@ def _write_success_log(
         ]
     if spec.dek is not None:
         lines.append("encryption       : data (per-archive DEK wrapped to the "
-                     "recipient key; manifest signed)")
+                     "recipient key)")
     lines += [
         "",
         "counters         : "

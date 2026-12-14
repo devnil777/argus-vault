@@ -52,11 +52,10 @@ SCHEMA_VERSION = 1
 # content step was encrypted with the manifest DEK.
 ENCRYPTION_DATA = "data"
 
-# Where the detached manifest signature (crypto.Signature.to_json
-# serialized) lives inside an archive. The signature covers the EXACT
-# ".backup/manifest.json" member bytes. Verified against the signing key
-# pinned in the external signing_public.pem file).
-MANIFEST_SIGNATURE_MEMBER = ".backup/manifest.json.sig"
+# Legacy member that held a detached Ed25519 manifest signature. Signing
+# is gone: this name is only recognized so archives created by older
+# versions still load, and the member itself is ignored.
+LEGACY_MANIFEST_SIGNATURE_MEMBER = ".backup/manifest.json.sig"
 
 _UTC = datetime.UTC
 _EPOCH_DT = datetime.datetime(1970, 1, 1, tzinfo=_UTC)
@@ -298,14 +297,13 @@ class Manifest:
     encryption: str | None = field(default=None, kw_only=True)
     # crypto.WrappedKey.to_json() dicts: the DEK wrapped for each recipient.
     wrapped_keys: list[dict] | None = field(default=None, kw_only=True)
-    signing_key_id: str | None = field(default=None, kw_only=True)
 
     def to_json(self) -> dict:
         """All legacy keys present; None serializes as explicit null (UTF-8 friendly).
 
-        The encryption-envelope fields (encryption/wrapped_keys/
-        signing_key_id) are included ONLY when set, so
-        legacy unencrypted manifests gain no extra keys at all.
+        The encryption-envelope fields (encryption/wrapped_keys) are
+        included ONLY when set, so legacy unencrypted manifests gain no
+        extra keys at all. A legacy ``signing_key_id`` is never emitted.
         """
         d: dict = {
             "schema_version": self.schema_version,
@@ -329,8 +327,6 @@ class Manifest:
             d["encryption"] = self.encryption
         if self.wrapped_keys is not None:
             d["wrapped_keys"] = [dict(item) for item in self.wrapped_keys]
-        if self.signing_key_id is not None:
-            d["signing_key_id"] = self.signing_key_id
         return d
 
     @classmethod
@@ -379,10 +375,8 @@ class Manifest:
                 or any(not isinstance(item, dict) for item in wrapped_keys)):
             raise ValueError(
                 f"manifest 'wrapped_keys' must be a list of objects, got {wrapped_keys!r}")
-        signing_key_id = d.get("signing_key_id")
-        if signing_key_id is not None and not isinstance(signing_key_id, str):
-            raise ValueError(
-                f"manifest 'signing_key_id' must be a string or null, got {signing_key_id!r}")
+        # A legacy 'signing_key_id' is ignored entirely (any type/value):
+        # archives signed by older versions must keep loading.
         return cls(
             manifest_id=d["manifest_id"],
             filename=d["filename"],
@@ -401,5 +395,4 @@ class Manifest:
             counters=dict(counters),
             encryption=encryption,
             wrapped_keys=[dict(item) for item in wrapped_keys] if wrapped_keys is not None else None,
-            signing_key_id=signing_key_id,
         )

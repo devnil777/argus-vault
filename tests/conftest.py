@@ -162,14 +162,16 @@ def run_cli(argv) -> int:
 # ---------------------------------------------------------------------------
 
 _GENERIC_READ = 0x80000000
+_GENERIC_WRITE = 0x40000000
+_FILE_SHARE_READ = 0x00000001
 _OPEN_EXISTING = 3
 _FILE_ATTRIBUTE_NORMAL = 0x80
 _INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 
 
-def _hold_exclusive(path: str, ready: threading.Event,
-                    release: threading.Event, result: dict) -> None:
-    """Open ``path`` with share-mode 0 and hold it until ``release``."""
+def _hold_open(path: str, access: int, share: int, ready: threading.Event,
+               release: threading.Event, result: dict) -> None:
+    """Open ``path`` with ``access``/``share`` and hold it until ``release``."""
     k32 = ctypes.windll.kernel32
     k32.CreateFileW.restype = ctypes.c_void_p
     k32.CreateFileW.argtypes = [
@@ -178,7 +180,7 @@ def _hold_exclusive(path: str, ready: threading.Event,
     ]
     k32.CloseHandle.restype = ctypes.c_bool
     k32.CloseHandle.argtypes = [ctypes.c_void_p]
-    handle = k32.CreateFileW(path, _GENERIC_READ, 0, None,
+    handle = k32.CreateFileW(path, access, share, None,
                              _OPEN_EXISTING, _FILE_ATTRIBUTE_NORMAL, None)
     if handle is None or handle == _INVALID_HANDLE_VALUE:
         result["handle"] = None
@@ -192,12 +194,12 @@ def _hold_exclusive(path: str, ready: threading.Event,
 
 
 @contextlib.contextmanager
-def exclusive_lock(path: Path):
-    """Hold an exclusive (share-mode 0) open on ``path`` for the block."""
+def _held_open(path: Path, *, access: int, share: int, what: str):
     ready, release = threading.Event(), threading.Event()
     result: dict = {}
-    t = threading.Thread(target=_hold_exclusive,
-                         args=(str(path), ready, release, result), daemon=True)
+    t = threading.Thread(target=_hold_open,
+                         args=(str(path), access, share, ready, release, result),
+                         daemon=True)
     t.start()
     if not ready.wait(10):
         release.set()
@@ -206,12 +208,32 @@ def exclusive_lock(path: Path):
     if not result.get("handle"):
         release.set()
         t.join(5)
-        pytest.fail(f"could not open {path} exclusively (error {result.get('error')})")
+        pytest.fail(f"could not open {path} {what} (error {result.get('error')})")
     try:
         yield
     finally:
         release.set()
         t.join(5)
+
+
+@contextlib.contextmanager
+def exclusive_lock(path: Path):
+    """Hold an exclusive (share-mode 0) open on ``path`` for the block."""
+    with _held_open(path, access=_GENERIC_READ, share=0, what="exclusively"):
+        yield
+
+
+@contextlib.contextmanager
+def writer_lock(path: Path):
+    """Hold a writer handle that still allows readers (share=READ).
+
+    This is the case the old read-only probe missed: RAR fails on it
+    (it does not get write access), while a probe sharing READ|WRITE
+    would incorrectly report the file as readable.
+    """
+    with _held_open(path, access=_GENERIC_WRITE, share=_FILE_SHARE_READ,
+                    what="for writing (share=READ)"):
+        yield
 
 
 # ---------------------------------------------------------------------------
