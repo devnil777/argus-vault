@@ -22,7 +22,7 @@ import sys
 from pathlib import Path
 
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:[-+].*)?$")
-INIT_RE = re.compile(r'^__version__\s*=\s*"([^"]*)"\s*$', re.M)
+INIT_RE = re.compile(r'^[ \t]*__version__[ \t]*=[ \t]*"([^"]*)"[ \t]*$', re.M)
 
 PARTS = ("none", "patch", "minor", "major")
 

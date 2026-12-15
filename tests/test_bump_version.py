@@ -38,7 +38,9 @@ def test_patch_writes_init(tmp_path):
     r = run(tmp_path, "--part", "patch")
     assert r.returncode == 0, r.stderr
     assert r.stdout.strip() == "0.0.2"
-    assert '__version__ = "0.0.2"' in (tmp_path / "backuper" / "__init__.py").read_text()
+    updated_init = (tmp_path / "backuper" / "__init__.py").read_text()
+    assert '__version__ = "0.0.2"' in updated_init
+    assert updated_init.endswith("\n")
 
 
 def test_set_explicit(tmp_path):
