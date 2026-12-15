@@ -122,6 +122,31 @@ def test_parse_schedule_daily():
     assert spec.interval_minutes is None
 
 
+def test_parse_schedule_daily_idle():
+    spec = scheduler.parse_schedule("12:00", None, None, None, idle=True, idle_timeout=120)
+    assert spec.idle is True
+    assert spec.idle_timeout_minutes == 120
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"idle": True},
+    {"idle_timeout": 30},
+])
+def test_parse_schedule_idle_requires_daily_and_idle(kwargs):
+    with pytest.raises(ConfigError):
+        scheduler.parse_schedule(None, "MON", "09:00", None, **kwargs)
+
+
+def test_parse_schedule_idle_timeout_requires_idle():
+    with pytest.raises(ConfigError, match="requires --idle"):
+        scheduler.parse_schedule("12:00", None, None, None, idle_timeout=30)
+
+
+def test_parse_schedule_idle_timeout_bounds():
+    with pytest.raises(ConfigError):
+        scheduler.parse_schedule("12:00", None, None, None, idle=True, idle_timeout=0)
+
+
 def test_parse_schedule_weekly():
     spec = scheduler.parse_schedule(None, "MON,WED", "09:30", None)
     assert spec.weekly_days == ("MON", "WED")
@@ -353,6 +378,30 @@ def test_build_task_xml_daily():
     assert exec_el.findtext(f"{ns}Command") == "cmd.exe"
     assert exec_el.findtext(f"{ns}Arguments") == "/d /c echo"
     assert exec_el.findtext(f"{ns}WorkingDirectory") == "C:\\work"
+
+
+def test_build_task_xml_idle_timeout():
+    spec = scheduler.ScheduleSpec(daily="12:00", idle=True, idle_timeout_minutes=120)
+    root = ET.fromstring(scheduler.build_task_xml(spec, "cmd.exe", "args", "wd", name="t"))
+    ns = _NS
+    assert root.findtext(f"{ns}Settings/{ns}IdleSettings/{ns}WaitTimeout") == "PT120M"
+    assert root.findtext(f"{ns}Settings/{ns}RunOnlyIfIdle") == "true"
+    assert root.findtext(f"{ns}Settings/{ns}StartWhenAvailable") == "false"
+
+
+def test_build_task_xml_idle_without_timeout():
+    spec = scheduler.ScheduleSpec(daily="12:00", idle=True)
+    root = ET.fromstring(scheduler.build_task_xml(spec, "cmd.exe", "args", "wd", name="t"))
+    ns = _NS
+    assert root.findtext(f"{ns}Settings/{ns}IdleSettings/{ns}WaitTimeout") is None
+    assert root.findtext(f"{ns}Settings/{ns}RunOnlyIfIdle") == "true"
+
+
+def test_build_task_xml_idle_disables_start_when_available_even_if_requested():
+    spec = scheduler.ScheduleSpec(daily="12:00", idle=True, idle_timeout_minutes=120)
+    root = ET.fromstring(scheduler.build_task_xml(
+        spec, "cmd.exe", "args", "wd", name="t", start_when_available=True))
+    assert root.findtext(f"{_NS}Settings/{_NS}StartWhenAvailable") == "false"
 
 
 def test_build_task_xml_weekly():

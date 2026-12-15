@@ -69,6 +69,8 @@ class ScheduleSpec:
     weekly_days: tuple[str, ...] = ()
     at: str | None = None
     interval_minutes: int | None = None
+    idle: bool = False
+    idle_timeout_minutes: int | None = None
 
 
 def _require_windows() -> None:
@@ -102,6 +104,8 @@ def parse_schedule(
     weekly: str | None,
     at: str | None,
     interval: int | None,
+    idle: bool = False,
+    idle_timeout: int | None = None,
 ) -> ScheduleSpec:
     """Validate CLI schedule options and build a :class:`ScheduleSpec`."""
     provided = [
@@ -114,10 +118,24 @@ def parse_schedule(
             "specify exactly one schedule: --daily HH:MM, --weekly DAYS --at HH:MM, "
             "or --interval MINUTES")
 
+    if idle_timeout is not None and not idle:
+        raise ConfigError("--idle-timeout requires --idle")
+    if idle and daily is None:
+        raise ConfigError("--idle and --idle-timeout are only valid with --daily")
+    if idle_timeout is not None:
+        if isinstance(idle_timeout, bool) or not isinstance(idle_timeout, int):
+            raise ConfigError("--idle-timeout must be an integer number of minutes")
+        if not 1 <= idle_timeout <= 1439:
+            raise ConfigError("--idle-timeout must be between 1 and 1439 minutes")
+
     if daily is not None:
         if at is not None:
             raise ConfigError("--at cannot be combined with --daily")
-        return ScheduleSpec(daily=_parse_time(daily, "--daily"))
+        return ScheduleSpec(
+            daily=_parse_time(daily, "--daily"),
+            idle=idle,
+            idle_timeout_minutes=idle_timeout,
+        )
 
     if weekly is not None:
         if at is None:
@@ -293,15 +311,21 @@ def build_task_xml(
     _add(settings, "DisallowStartIfOnBatteries", "false")
     _add(settings, "StopIfGoingOnBatteries", "false")
     _add(settings, "AllowHardTerminate", "true")
-    _add(settings, "StartWhenAvailable", "true" if start_when_available else "false")
+    # A missed idle trigger must not be replayed after its wait window (for
+    # example after shutdown or sleep). Task Scheduler's catch-up behavior can
+    # outlive IdleSettings.WaitTimeout, so disable it for bounded idle runs.
+    _add(settings, "StartWhenAvailable",
+         "true" if start_when_available and not schedule.idle else "false")
     _add(settings, "RunOnlyIfNetworkAvailable", "false")
     idle = ET.SubElement(settings, _q("IdleSettings"))
+    if schedule.idle and schedule.idle_timeout_minutes is not None:
+        _add(idle, "WaitTimeout", f"PT{schedule.idle_timeout_minutes}M")
     _add(idle, "StopOnIdleEnd", "false")
     _add(idle, "RestartOnIdle", "false")
     _add(settings, "AllowStartOnDemand", "true")
     _add(settings, "Enabled", "true")
     _add(settings, "Hidden", "false")
-    _add(settings, "RunOnlyIfIdle", "false")
+    _add(settings, "RunOnlyIfIdle", "true" if schedule.idle else "false")
     _add(settings, "WakeToRun", "false")
     _add(settings, "ExecutionTimeLimit", "PT0S")
     _add(settings, "Priority", "7")

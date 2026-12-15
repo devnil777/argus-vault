@@ -165,6 +165,10 @@ def build_parser() -> argparse.ArgumentParser:
                       help="run every N minutes")
     sched_add.add_argument("--at", metavar="HH:MM", default=None,
                            help="time of day, required with --weekly")
+    sched_add.add_argument("--idle", action="store_true",
+                           help="wait for Windows idle after a daily trigger")
+    sched_add.add_argument("--idle-timeout", metavar="MINUTES", type=int, default=None,
+                           help="maximum minutes to wait after the daily trigger (requires --idle)")
     sched_add.add_argument("--exe", metavar="PATH", default=None,
                            help="executable to schedule (default: this backuper)")
     sched_add.add_argument("--rar", metavar="PATH", default=None,
@@ -208,7 +212,9 @@ def _run_schedule(args: argparse.Namespace) -> int:
     from backuper import scheduler  # noqa: PLC0415 — lazy: startup speed
 
     if args.schedule_action == "add":
-        spec = scheduler.parse_schedule(args.daily, args.weekly, args.at, args.interval)
+        spec = scheduler.parse_schedule(
+            args.daily, args.weekly, args.at, args.interval,
+            idle=args.idle, idle_timeout=args.idle_timeout)
         name = scheduler.create_task(
             args.dir, args.kind, spec, exe=args.exe, rar=args.rar,
             force=args.force, start_when_available=not args.no_start_when_available,

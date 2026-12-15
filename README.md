@@ -64,7 +64,7 @@ backuper diff  D:\Backups\Docs                                            # ин
 backuper password D:\Backups\Docs\2026-11-09\2026-11-09_031500_full.rar   # вывести пароль архива для распаковки
 ```
 
-`keygen` (или `init --generate-keys`) создаёт ровно одну пару ключей RSA-3072 и печатает один key id и fingerprint; приватный ключ храните отдельно и безопасно. Планирование: `backuper schedule add D:\Backups\Docs diff --daily 03:00`.
+`keygen` (или `init --generate-keys`) создаёт ровно одну пару ключей RSA-3072 и печатает один key id и fingerprint; приватный ключ храните отдельно и безопасно. Пример ежедневного планирования — `backuper schedule add D:\Backups\Docs diff --daily 04:00`.
 
 ## Конфиг
 
@@ -170,10 +170,22 @@ rar x 2026-11-09_092000_diff.rar D:\Restore\
 
 ## Планировщик
 
-- `backuper schedule add <job> {diff|full} (--daily HH:MM | --weekly DAYS --at HH:MM | --interval MINUTES)`
+- `backuper schedule add <job> {diff|full} (--daily HH:MM | --weekly DAYS --at HH:MM | --interval MINUTES) [--idle [--idle-timeout MINUTES]]`
 - `backuper schedule remove <job>` / `backuper schedule show [<job>]`
 - Задачи работают только пока пользователь залогинен; вывод пишется в `.schedule.log`.
 - Автоопределение программы: exe или `python -m backuper`.
+
+Примеры:
+
+```
+# Каждый день в 04:00
+backuper schedule add D:\Backups\Docs diff --daily 04:00
+
+# Каждый день с 12:00: ждать системного простоя не более двух часов
+backuper schedule add D:\Backups\Docs diff --daily 12:00 --idle --idle-timeout 120
+```
+
+`--idle` включает условие простоя Windows для ежедневной задачи. С `--idle-timeout MINUTES` Windows ждёт выполнения условия не дольше указанного времени после триггера; если простой наступит в этом окне, задача запустится один раз. Если нет — запуск за этот день пропускается. Без `--idle-timeout` окно ожидания задаёт Windows. Эта функция использует системное определение простоя Windows, а не проверяет отдельно загрузку CPU/диска.
 
 ## Коды возврата
 
