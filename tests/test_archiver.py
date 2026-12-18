@@ -1,15 +1,19 @@
-"""Tests for the archiver hashing / sidecar helpers (RAR only for the
-encryption-envelope test; everything else is pure Python)."""
+"""Archive creation, encryption, hashing and sidecar tests."""
 
 import dataclasses
 import hashlib
 import json
 import os
 import uuid
+from pathlib import Path
+
+import pytest
 
 import backuper.archiver as archiver
 import backuper.crypto as crypto
 import backuper.rar_runner as rar_runner
+import backuper.sevenzip_runner as sevenzip_runner
+from backuper.archive_backend import winapi_path
 from backuper.archiver import (
     CreateOutcome,
     CreateSpec,
@@ -20,10 +24,11 @@ from backuper.archiver import (
     write_sidecar_with_progress,
 )
 from backuper.config import config_from_bytes
-from backuper.errors import EpochError
+from backuper.errors import EpochError, VerificationError
 from backuper.models import (
     ENCRYPTION_DATA,
     LEGACY_MANIFEST_SIGNATURE_MEMBER,
+    FileEntry,
     Manifest,
     Snapshot,
 )
@@ -116,14 +121,21 @@ def test_write_sidecar_with_progress(capsys, tmp_path):
 # stage 1.3 / 1.4: commit boundary + no-overwrite guard (direct, no RAR)
 # ---------------------------------------------------------------------------
 
-def _make_spec(tmp_path, name_ts="2026-01-01_000000"):
+@dataclasses.dataclass
+class _StubRunner:
+    format: str
+    path: Path = Path("unused.exe")
+
+
+def _make_spec(tmp_path, name_ts="2026-01-01_000000", *, fmt="rar"):
     epoch = tmp_path / "epoch"
     epoch.mkdir(exist_ok=True)
     src = tmp_path / "src"
     src.mkdir(exist_ok=True)
     manifest = Manifest(
         manifest_id=str(uuid.uuid4()),
-        filename=f"{name_ts}_full.rar",
+        filename=f"{name_ts}_full.{fmt}",
+        archive_format=fmt,
         archive_type="full",
         created_utc="2026-01-01T00:00:00Z",
         config_name="config.yaml",
@@ -183,7 +195,7 @@ def test_create_archive_sidecar_interrupted_still_committed(tmp_path, monkeypatc
 
     monkeypatch.setattr(archiver, "write_sidecar_with_progress", _boom)
 
-    outcome = create_archive(object(), spec, progress=False)
+    outcome = create_archive(_StubRunner("rar"), spec, progress=False)
     assert isinstance(outcome, CreateOutcome)
     assert outcome.committed is True
     assert outcome.archive.is_file()
@@ -200,7 +212,7 @@ def test_create_archive_existing_target_raises(tmp_path):
 
     before = target.read_bytes()
     try:
-        create_archive(object(), spec, progress=False)
+        create_archive(_StubRunner("rar"), spec, progress=False)
     except EpochError:
         pass
     else:
@@ -213,18 +225,19 @@ def test_create_archive_existing_target_raises(tmp_path):
 # encrypted archives: envelope only, no detached signature member
 # ---------------------------------------------------------------------------
 
-def _encrypted_spec(tmp_path) -> tuple[CreateSpec, str]:
+def _encrypted_spec(tmp_path, *, fmt="rar") -> tuple[CreateSpec, str]:
     """A real encrypted full CreateSpec (recipient key in the config)."""
     _, rec_pub, rec_id = _recipient_keypair()
-    spec, _epoch = _make_spec(tmp_path)
+    spec, _epoch = _make_spec(tmp_path, fmt=fmt)
     pem_block = "\n".join(
         "  " + line for line in rec_pub.decode("ascii").strip().splitlines())
     cfg_bytes = (
         f"source: {spec.source.as_posix()}\n"
+        f"archiver: {fmt}\n"
         f"recipient_public_key: |\n{pem_block}\n"
     ).encode()
     spec = dataclasses.replace(
-        spec, config=config_from_bytes(cfg_bytes),
+        spec, config=config_from_bytes(cfg_bytes), config_bytes=cfg_bytes,
         dek=crypto.generate_archive_password())
     return spec, rec_id
 
@@ -254,3 +267,62 @@ def test_encrypted_archive_has_envelope_and_no_signature_member(tmp_path, rar):
     assert man.wrapped_keys[0]["algorithm"] == crypto.WRAP_ALGORITHM
     # signing metadata is gone from newly created manifests
     assert "signing_key_id" not in data
+
+
+@pytest.mark.parametrize("with_file", [False, True])
+def test_7z_stages_logically_empty_dirs_without_excluded_contents(tmp_path, with_file):
+    try:
+        exe = sevenzip_runner.find_7z()
+    except FileNotFoundError:
+        pytest.skip("7z.exe not found")
+    runner = sevenzip_runner.SevenZipRunner(exe)
+    spec, _ = _encrypted_spec(tmp_path, fmt="7z")
+    empty = "parent/empty"
+    (spec.source / empty).mkdir(parents=True)
+    (spec.source / empty / "excluded.tmp").write_bytes(b"excluded")
+    spec.empty_dirs_to_add = [empty]
+    spec.snapshot.empty_dirs = ["parent", empty]
+    if with_file:
+        (spec.source / "keep.txt").write_bytes(b"keep")
+        spec.snapshot.files.append(FileEntry("keep.txt", 4, 0))
+        spec.files_to_add = ["keep.txt"]
+
+    outcome = create_archive(runner, spec, progress=True)
+    entries = sevenzip_runner.list_entries(runner, outcome.archive)
+    files, folders, problems = archiver.split_entries(entries)
+    assert not problems
+    assert empty in folders
+    assert set(files) == set(archiver.SERVICE_MEMBERS_FULL + spec.files_to_add)
+    assert not sevenzip_runner.validate_encryption(entries, True)
+    log = outcome.archive.with_suffix(".7z.log").read_text(encoding="utf-8")
+    assert "7z version" in log and "7z commands:" in log
+    assert ("content step skipped" in log) == (not with_file)
+    assert spec.dek is not None
+    assert crypto.password_for_archive(spec.dek).decode() not in log
+
+
+def test_7z_encryption_mismatch_removes_partial_archive_and_long_staging(tmp_path, monkeypatch):
+    spec, epoch = _make_spec(tmp_path, fmt="7z")
+    empty = "/".join(["long" * 20] * 4)
+    spec.empty_dirs_to_add = [empty]
+    spec.snapshot.empty_dirs = [empty]
+    staged = []
+    entries = []
+
+    def create_step(runner, target, cwd, names, *, final, compression):
+        assert final and cwd != spec.source and empty in names
+        staged.append(cwd)
+        assert not os.listdir(winapi_path(cwd / empty))
+        for name in archiver.SERVICE_MEMBERS_FULL:
+            entries.append({"Name": name, "Type": "File", "Size": (cwd / name).stat().st_size,
+                            "Encrypted": "+"})
+        entries.append({"Name": empty, "Type": "Directory", "Size": 0, "Encrypted": "-"})
+        target.write_bytes(b"partial")
+        return sevenzip_runner.SevenZipResult([], 0)
+
+    monkeypatch.setattr(sevenzip_runner, "create_step", create_step)
+    monkeypatch.setattr(sevenzip_runner, "list_entries", lambda *a, **kw: entries)
+    with pytest.raises(VerificationError, match="Encrypted"):
+        create_archive(_StubRunner("7z"), spec, progress=False)
+    assert not staged[0].exists()
+    assert not list(epoch.iterdir())

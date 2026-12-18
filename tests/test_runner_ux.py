@@ -168,6 +168,7 @@ def test_verify_reports_each_manifest_and_checks_keys_only_next_to_config(
     epoch_dir.mkdir()
     archive_dir = epoch_dir / "archives"
     archive_dir.mkdir()
+    (epoch_dir / "full.rar").touch()
     (archive_dir / RECIPIENT_PRIVATE_NAME).write_bytes(b"not a job key")
     reports = [
         SimpleNamespace(archive=epoch_dir / "full.rar",
@@ -186,7 +187,7 @@ def test_verify_reports_each_manifest_and_checks_keys_only_next_to_config(
         def release(self):
             pass
 
-    monkeypatch.setattr(runner, "_resolve_runner", lambda _path: (object(), "test"))
+    monkeypatch.setattr(runner, "_resolve_runner", lambda _path: (SimpleNamespace(path="rar"), "test"))
     monkeypatch.setattr(runner.chain, "resolve_epoch", lambda *_args: epoch_dir)
     monkeypatch.setattr(runner, "verify_chain", lambda *_args, **_kwargs: reports)
     monkeypatch.setattr(runner, "print_reports", lambda _reports: None)

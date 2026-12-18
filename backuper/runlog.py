@@ -15,7 +15,7 @@ from __future__ import annotations
 import contextlib
 import sys
 import threading
-from collections.abc import Iterator
+from collections.abc import Generator
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -51,12 +51,11 @@ class RunLog:
             except (OSError, ValueError):
                 pass
 
-    def raw_rar(self, title: str, result) -> None:
-        """Record one raw RAR invocation, including its full output.
+    def raw_archive(self, title: str, result) -> None:
+        """Record one archiver invocation, including its full output.
 
         The result object is duck-typed (``exit_code``, ``exit_description``,
-        ``stdout()``, ``stderr()``), so nothing from :mod:`backuper.rar_runner`
-        has to be imported here.
+        ``stdout()``, ``stderr()``) to avoid backend-specific imports.
         """
         try:
             exit_code = getattr(result, "exit_code", "unknown")
@@ -70,6 +69,8 @@ class RunLog:
         except Exception:  # noqa: BLE001 — logging must never break the run
             return
         self.write(text)
+
+    raw_rar = raw_archive
 
     def finish(self, *, exit_code: int | None, elapsed_s: float) -> None:
         """Write the footer once; later calls are ignored."""
@@ -188,7 +189,7 @@ class _Tee:
 
 
 @contextlib.contextmanager
-def tee(runlog: RunLog | None) -> Iterator[None]:
+def tee(runlog: RunLog | None) -> Generator[None, None, None]:
     """Mirror ``sys.stdout``/``sys.stderr`` into ``runlog`` while active.
 
     The original streams are restored in ``finally``, so exceptions and nested

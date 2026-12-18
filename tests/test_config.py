@@ -62,9 +62,29 @@ def test_load_config_defaults(tmp_path):
     p = write_cfg(tmp_path, "source: C:/x\n")
     cfg = load_config(p)
     assert cfg.compression == 3
+    assert cfg.archiver == "rar"
     assert cfg.exclude_extensions == []
     assert cfg.exclude_dirs == []
     assert cfg.lock_check_extensions == []
+
+
+@pytest.mark.parametrize("value", ["RAR", "7Z", "' rar '", "zip", "null", "true", "7", "[]", "{}", "''"])
+def test_archiver_rejects_invalid_values(tmp_path, value):
+    p = write_cfg(tmp_path, f"source: C:/Data\narchiver: {value}\n")
+    with pytest.raises(ConfigError, match="archiver"):
+        load_config(p)
+    with pytest.raises(ConfigError, match="archiver"):
+        config_from_bytes(p.read_bytes())
+
+
+def test_archiver_semantics_and_keygen(tmp_path, recipient_pem):
+    legacy = config_from_bytes(b"source: C:/Data\n")
+    explicit = config_from_bytes(b"source: C:/Data\narchiver: rar\n")
+    assert semantic_key(legacy) == semantic_key(explicit)
+    p = write_cfg(tmp_path, "source: C:/Data\narchiver: 7z\n")
+    assert semantic_key(load_config(p)) != semantic_key(legacy)
+    rewrite_config_with_public_keys(p, recipient_pem, force=False)
+    assert config_from_bytes(p.read_bytes()).archiver == "7z"
 
 
 def test_config_missing_file(tmp_path):
@@ -341,7 +361,7 @@ def test_non_rsa_recipient_key_is_rejected():
     assert "recipient_public_key" in str(ei.value)
 
 
-def test_semantic_key_is_6_tuple_and_ignores_pem_whitespace(recipient_pem):
+def test_semantic_key_ignores_pem_whitespace(recipient_pem):
     block_cfg = config_from_bytes(
         f"source: C:/Data\nrecipient_public_key: {_block(recipient_pem)}".encode())
     # Same key, JSON-style quoting: different raw whitespace, same semantics.
@@ -350,9 +370,9 @@ def test_semantic_key_is_6_tuple_and_ignores_pem_whitespace(recipient_pem):
          + json.dumps(recipient_pem.decode("ascii")) + "\n").encode("utf-8"))
 
     key = semantic_key(block_cfg)
-    assert len(key) == 6
+    assert len(key) == 7
     assert key == semantic_key(inline_cfg)
-    assert key[5] == block_cfg.recipient_key_id
+    assert key[-1] == block_cfg.recipient_key_id
     assert block_cfg.recipient_public_pem == inline_cfg.recipient_public_pem
 
     # a different key changes the tuple
@@ -362,7 +382,7 @@ def test_semantic_key_is_6_tuple_and_ignores_pem_whitespace(recipient_pem):
     assert semantic_key(other) != key
 
     # no key -> None in the tuple
-    assert semantic_key(config_from_bytes(b"source: C:/Data\n"))[5] is None
+    assert semantic_key(config_from_bytes(b"source: C:/Data\n"))[-1] is None
 
 
 def test_private_key_path_only_accepts_recipient(tmp_path):

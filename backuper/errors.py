@@ -3,8 +3,8 @@
 Every error carries a human-readable message. ``cli`` catches
 ``BackuperError`` and exits with the class ``exit_code``:
 
-    1 preflight failed (rar not found, source missing, bad job dir layout)
-    2 a RAR invocation returned nonzero
+    1 preflight failed (archiver not found, source missing, bad job dir layout)
+    2 an archiver invocation returned nonzero
     3 verification failed
     4 job lock held by another backuper process
     5 config/epoch error
@@ -22,15 +22,18 @@ class BackuperError(Exception):
 
 
 class PreflightError(BackuperError):
-    """Pre-run checks failed: rar not found, source missing, bad job dir layout."""
+    """Pre-run checks failed: archiver not found, source missing, bad job dir layout."""
 
     exit_code = 1
 
 
-class RarError(BackuperError):
-    """A RAR invocation returned a nonzero exit code."""
+class ArchiveError(BackuperError):
+    """An archiver invocation returned a nonzero exit code."""
 
     exit_code = 2
+
+
+RarError = ArchiveError
 
 
 class VerificationError(BackuperError):

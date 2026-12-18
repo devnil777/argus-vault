@@ -2,6 +2,7 @@
 
 import json
 import re
+from dataclasses import replace
 
 import pytest
 
@@ -203,9 +204,37 @@ def make_manifest() -> Manifest:
 
 def test_manifest_roundtrip():
     m = make_manifest()
+    assert m.archive_format == "rar"
+    assert m.archiver_version == m.to_json()["rar_version"] == "7.22"
+    assert "archive_format" not in m.to_json()
+    assert "archiver_version" not in m.to_json()
     assert Manifest.from_json(m.to_json()) == m
     m2 = Manifest.from_json(json.loads(json_bytes(m.to_json())))
     assert m2 == m
+
+
+def test_manifest_7z_roundtrip():
+    m = replace(make_manifest(), filename="backup_full.7z", archive_format="7z", rar_version="25.01")
+    data = m.to_json()
+    assert data["archive_format"] == "7z"
+    assert data["archiver_version"] == m.archiver_version == "25.01"
+    assert "rar_version" not in data
+    assert Manifest.from_json(data) == m
+    for key in ("archive_format", "archiver_version"):
+        with pytest.raises(ValueError):
+            Manifest.from_json({k: v for k, v in data.items() if k != key})
+    with pytest.raises(ValueError, match="archiver_version"):
+        Manifest.from_json({**data, "archiver_version": 7})
+
+
+@pytest.mark.parametrize("override", [
+    {"filename": "x.7z"}, {"filename": "x.zip"}, {"base_full": "full.7z"},
+    {"previous_filename": "prev.7z"}, {"archive_format": "zip"}, {"archive_format": None},
+    {"archive_format": "7z", "archiver_version": "25.01"},
+])
+def test_manifest_rejects_mismatched_formats(override):
+    with pytest.raises(ValueError, match="archive_format"):
+        Manifest.from_json({**make_manifest().to_json(), **override})
 
 
 def test_manifest_null_fields_explicit_and_roundtrip():

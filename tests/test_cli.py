@@ -3,6 +3,7 @@
 import os
 import subprocess
 import sys
+from unittest.mock import Mock
 
 import conftest
 import pytest
@@ -42,6 +43,33 @@ def test_diagnose_help_is_systemexit_zero():
     with pytest.raises(SystemExit) as ei:
         conftest.run_cli(["diagnose", "--help"])
     assert ei.value.code == 0
+
+
+@pytest.mark.parametrize("command", ["full", "diff", "list", "password", "verify"])
+@pytest.mark.parametrize("rar", [None, "Win RAR/Rar.exe"])
+def test_archiver_paths_forwarded(monkeypatch, command, rar):
+    run = Mock(return_value=0)
+    monkeypatch.setattr(f"backuper.runner.cmd_{command}", run)
+    target = "archive.7z" if command == "password" else "job"
+    argv = [command, target, "--7z", "7 Zip/7z.exe"]
+    if rar is not None:
+        argv.extend(["--rar", rar])
+    assert conftest.run_cli(argv) == 0
+    run.assert_called_once()
+    assert run.call_args.kwargs["seven_zip_path"] == "7 Zip/7z.exe"
+    if command in ("full", "diff"):
+        assert run.call_args.args[-1] == rar
+    else:
+        assert run.call_args.kwargs["rar_path"] == rar
+
+
+@pytest.mark.parametrize("check", ["archive", "rar"])
+def test_verify_passes_archive_check_to_runner(monkeypatch, check):
+    run = Mock(return_value=0)
+    monkeypatch.setattr("backuper.runner.cmd_verify", run)
+    assert conftest.run_cli(["verify", "--check", check]) == 0
+    assert run.call_args.kwargs["check"] == check
+    assert "seven_zip_path" not in run.call_args.kwargs
 
 
 def test_diff_allow_shared_files_tri_state():

@@ -8,7 +8,8 @@ import pytest
 import yaml
 from conftest import run_cli, stored_files
 
-from backuper import chain, crypto, rar_runner
+from backuper import chain, crypto, sevenzip_runner
+from backuper.archive_backend import backend_for
 from backuper.config import config_from_bytes, load_config, semantic_key
 from backuper.errors import EpochError
 from backuper.models import (
@@ -16,8 +17,6 @@ from backuper.models import (
     LEGACY_MANIFEST_SIGNATURE_MEMBER,
     json_bytes,
 )
-
-pytestmark = pytest.mark.skipif(conftest.RAR_PATH is None, reason="Rar.exe not found")
 
 # Real keypairs, generated once per module (RSA-3072 keygen is slowish).
 _RECIPIENT = None   # (private_pem, public_pem, key_id)
@@ -158,25 +157,45 @@ def test_full_refused_in_diff_only_epoch(job):
     assert len(job.archives()) == 1
 
 
-def test_epoch_full_or_none_unit(tmp_path):
+@pytest.mark.parametrize("fmt", ["rar", "7z"])
+def test_epoch_full_or_none_unit(tmp_path, fmt):
     epoch_dir = tmp_path / "2026-01-01"
     epoch_dir.mkdir()
     assert chain.epoch_full_or_none(epoch_dir) is None
 
-    full = epoch_dir / "2026-01-01_000000_full.rar"
+    full = epoch_dir / f"2026-01-01_000000_full.{fmt}"
+    diff = epoch_dir / f"2026-01-01_010000_diff.{fmt}"
+    diff.touch()
+    for name in ("fixed.old.rar", "rebuilt.old.rar", "x.rar.tmp", "x.7z.sha256", "x.7z.log", "x.zip"):
+        (epoch_dir / name).touch()
+    assert chain.epoch_full_or_none(epoch_dir) is None
+    assert chain.tip_archive(epoch_dir) == diff
     full.write_bytes(b"")
-    (epoch_dir / "2026-01-01_010000_diff.rar").write_bytes(b"")
+    assert chain.epoch_archives(epoch_dir) == [full, diff]
     assert chain.epoch_full_or_none(epoch_dir) == full
     assert chain.epoch_full(epoch_dir) == full
     assert chain.is_full_name(full.name)
-    assert not chain.is_full_name("2026-01-01_010000_diff.rar")
+    assert not chain.is_full_name(diff.name)
 
-    (epoch_dir / "2026-01-01_020000_full.rar").write_bytes(b"")
+    (epoch_dir / f"2026-01-01_020000_full.{fmt}").write_bytes(b"")
     with pytest.raises(EpochError) as ei:
         chain.epoch_full_or_none(epoch_dir)
     assert "multiple full archives" in str(ei.value)
     with pytest.raises(EpochError):
         chain.epoch_full(epoch_dir)
+
+
+def test_mixed_epoch_rejected_even_without_full(tmp_path):
+    (tmp_path / "01_diff.rar").touch()
+    (tmp_path / "02_diff.7z").touch()
+    with pytest.raises(EpochError, match="mixed archive formats"):
+        chain.tip_archive(tmp_path)
+
+
+def test_manifest_format_must_match_archive_extension(tmp_path, monkeypatch):
+    monkeypatch.setattr(chain, "read_service_member", lambda *_: manifest_bytes())
+    with pytest.raises(EpochError, match="archive_format"):
+        chain.load_manifest(None, tmp_path / "renamed.7z")
 
 
 # ---------------------------------------------------------------------------
@@ -204,6 +223,8 @@ def manifest_bytes(**overrides) -> bytes:
                      "deleted_files": 0, "deleted_dirs": 0, "added_empty_dirs": 0},
     }
     data.update(overrides)
+    if data.get("archive_format") == "7z":
+        del data["rar_version"]
     return json_bytes(data)
 
 
@@ -218,9 +239,30 @@ def craft_archive(runner, target, staging, members: dict[str, bytes]) -> None:
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(data)
     names = [rel.replace("/", "\\") for rel in members]
-    res = rar_runner.create_step(runner, target, staging, names,
-                                 final=True, compression=0)
+    res = backend_for(runner).create_step(runner, target, staging, names, final=True, compression=0)
     assert res.ok, res.stdout() + res.stderr()
+
+
+def test_7z_base_without_full(tmp_path):
+    try:
+        runner = sevenzip_runner.SevenZipRunner(sevenzip_runner.find_7z())
+    except FileNotFoundError:
+        pytest.skip("7z.exe not found")
+    target = tmp_path / "2026-01-01_010000_diff.7z"
+    full = "2026-01-01_000000_full.7z"
+    config = VALID_CONFIG + b"archiver: 7z\n"
+    craft_archive(runner, target, tmp_path / "stage", {
+        ".backup/manifest.json": manifest_bytes(
+            filename=target.name, archive_format="7z", archiver_version="25.01",
+            base_full=full, previous_filename=full),
+        ".backup/files.json": VALID_FILES_JSON,
+        ".backup/config.yaml": config,
+    })
+    info = chain.check_base_archive(runner, target)
+    assert info.manifest.archive_format == "7z"
+    assert info.snapshot.files == []
+    assert info.config_bytes == config
+    assert len(info.notes) == 1 and full in info.notes[0]
 
 
 def test_check_base_archive_missing_file(rar, tmp_path):
@@ -344,10 +386,18 @@ def test_config_mismatch_warning_on_diff_but_archive_config_operative(job, capsy
 
 
 # ---------------------------------------------------------------------------
-# config_mismatch_warning with the encryption-key aspect (6-tuple)
+# config_mismatch_warning with the archiver and encryption-key aspects
 # ---------------------------------------------------------------------------
 
-def test_embedded_semantic_key_is_a_6_tuple_matching_semantic_key(job, tmp_path):
+def test_archiver_mismatch_warning():
+    legacy = b"source: C:/Data\n"
+    cfg = config_from_bytes(legacy + b"archiver: rar\n")
+    assert chain.config_mismatch_warning(cfg, legacy) is None
+    warning = chain.config_mismatch_warning(cfg, legacy + b"archiver: 7z\n")
+    assert warning is not None and "(archiver)" in warning
+
+
+def test_embedded_semantic_key_matches_semantic_key(job, tmp_path):
     """_embedded_semantic_key mirrors config.semantic_key incl. the key id."""
     config_path = tmp_path / "config.yaml"
     text = config_text_with_keys(
@@ -367,13 +417,14 @@ def test_embedded_semantic_key_is_a_6_tuple_matching_semantic_key(job, tmp_path)
         tuple(sorted(cfg.exclude_dirs)),
         tuple(sorted(cfg.lock_check_extensions)),
         cfg.compression,
+        cfg.archiver,
         cfg.recipient_key_id,
     )
     # signing is gone: the aspect list must stay in lockstep with the tuple
-    assert len(chain._ASPECT_NAMES) == len(semantic_key(cfg)) == 6
+    assert len(chain._ASPECT_NAMES) == len(semantic_key(cfg)) == 7
     assert tuple(chain._ASPECT_NAMES) == (
         "source", "exclude_extensions", "exclude_dirs", "lock_check_extensions",
-        "compression", "recipient_public_key")
+        "compression", "archiver", "recipient_public_key")
 
 
 def test_embedded_semantic_key_normalizes_absolute_exclude_dirs():

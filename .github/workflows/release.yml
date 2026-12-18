@@ -12,6 +12,10 @@ on:
         description: "Explicit version override (empty = use bump)"
         type: string
         default: ""
+      sevenzip_version:
+        description: "7-Zip version/tag to bundle (e.g. 26.06); empty = latest stable"
+        type: string
+        default: ""
 
 permissions:
   contents: write
@@ -75,9 +79,99 @@ jobs:
       - name: Install pandoc
         run: choco install pandoc --no-progress -y
 
+      - name: Fetch 7-Zip
+        id: fetch7z
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SEVENZIP_VERSION: ${{ inputs.sevenzip_version }}
+          SEVENZIP_REPO: ip7z/7zip
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = if ($null -eq $env:SEVENZIP_VERSION) { "" } else { $env:SEVENZIP_VERSION.Trim() }
+          $headers = @{
+            Accept = "application/vnd.github+json"
+            "X-GitHub-Api-Version" = "2022-11-28"
+            "User-Agent" = "argus-vault-release"
+          }
+          if (-not [string]::IsNullOrWhiteSpace($env:GITHUB_TOKEN)) {
+            $headers.Authorization = "Bearer $env:GITHUB_TOKEN"
+          }
+          if ([string]::IsNullOrWhiteSpace($version) -or $version -ieq "latest") {
+            $uri = "https://api.github.com/repos/$env:SEVENZIP_REPO/releases/latest"
+          } else {
+            $encoded = [uri]::EscapeDataString($version)
+            $uri = "https://api.github.com/repos/$env:SEVENZIP_REPO/releases/tags/$encoded"
+          }
+          try {
+            $release = Invoke-RestMethod -Uri $uri -Headers $headers
+          } catch {
+            throw "Cannot resolve 7-Zip release '$version': $($_.Exception.Message)"
+          }
+          $tag = [string]$release.tag_name
+          if ([string]::IsNullOrWhiteSpace($tag)) { throw "7-Zip release has no tag" }
+          $asset = @($release.assets | Where-Object { $_.name -match '^7z\d+-x64\.exe$' })
+          if ($asset.Count -ne 1) {
+            throw "Expected one x64 installer in 7-Zip $tag, found $($asset.Count)"
+          }
+          $asset = $asset[0]
+          $digest = [string]$asset.digest
+          if (-not $digest.StartsWith("sha256:", [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "7-Zip $tag asset $($asset.name) has no published sha256 digest"
+          }
+          $expected = $digest.Substring(7).ToLowerInvariant()
+          $installer = Join-Path $env:RUNNER_TEMP $asset.name
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $installer
+          $actual = (Get-FileHash -Algorithm SHA256 $installer).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) {
+            throw "7-Zip $tag SHA256 mismatch: expected $expected, got $actual"
+          }
+          Write-Host "Verified 7-Zip $tag ($($asset.name), sha256 $actual)"
+
+          $extractor = "C:\Program Files\7-Zip\7z.exe"
+          if (-not (Test-Path $extractor)) {
+            $cmd = Get-Command 7z.exe -ErrorAction SilentlyContinue
+            if ($cmd) { $extractor = $cmd.Source }
+          }
+          if (-not (Test-Path $extractor)) { throw "7-Zip extractor not found on runner" }
+          $installDir = Join-Path $env:RUNNER_TEMP "7zip-dist"
+          if (Test-Path $installDir) { Remove-Item -Recurse -Force $installDir }
+          New-Item -ItemType Directory -Force -Path $installDir | Out-Null
+          & $extractor x $installer "-o$installDir" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to extract 7-Zip $tag (exit $LASTEXITCODE)"
+          }
+          foreach ($name in @("7z.exe", "7z.dll", "License.txt")) {
+            if (-not (Test-Path (Join-Path $installDir $name))) {
+              throw "7-Zip $tag archive is missing $name"
+            }
+          }
+          $fileVersion = (Get-Item (Join-Path $installDir "7z.exe")).VersionInfo.FileVersion
+          $fileVersion = if ($null -eq $fileVersion) { "" } else { $fileVersion.Trim() }
+          if ($fileVersion -ne $tag) {
+            throw "7-Zip file version '$fileVersion' does not match release tag '$tag'"
+          }
+          $sourceAsset = @($release.assets | Where-Object {
+            $_.name -match '^7z\d+-src\.(7z|tar\.xz)$'
+          }) | Select-Object -First 1
+          $tagUrl = if ($release.html_url) {
+            [string]$release.html_url
+          } else {
+            "https://github.com/$env:SEVENZIP_REPO/releases/tag/$tag"
+          }
+          $sourceUrl = if ($sourceAsset) { [string]$sourceAsset.browser_download_url } else { $tagUrl }
+          "sevenzip_version=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "sevenzip_tag_url=$tagUrl" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "sevenzip_source_url=$sourceUrl" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Fetching 7-Zip $tag complete"
+
       - name: Stage release assets
         id: package
         shell: pwsh
+        env:
+          SEVENZIP_VERSION: ${{ steps.fetch7z.outputs.sevenzip_version }}
+          SEVENZIP_TAG_URL: ${{ steps.fetch7z.outputs.sevenzip_tag_url }}
+          SEVENZIP_SOURCE_URL: ${{ steps.fetch7z.outputs.sevenzip_source_url }}
         run: |
           $target = "${{ steps.bump.outputs.target }}"
           $zip = "argus-vault-v$target-win64.zip"
@@ -87,9 +181,43 @@ jobs:
             --variable pagetitle="argus-vault v$target" -o release\README.html
           Copy-Item dist\backuper.exe release\backuper.exe
           Copy-Item LICENSE release\LICENSE
+          $sevenDist = Join-Path $env:RUNNER_TEMP "7zip-dist"
+          New-Item -ItemType Directory -Force -Path release\7z | Out-Null
+          Copy-Item (Join-Path $sevenDist "7z.exe") release\7z\7z.exe
+          Copy-Item (Join-Path $sevenDist "7z.dll") release\7z\7z.dll
+          Copy-Item (Join-Path $sevenDist "License.txt") release\7z\License.txt
+          Copy-Item licenses\LGPL-2.1.txt release\LGPL-2.1.txt
+          $notices = Get-Content -Raw -Encoding UTF8 licenses\THIRD_PARTY_NOTICES.md.tmpl
+          $year = [DateTime]::UtcNow.Year.ToString()
+          $notices = $notices.Replace("{{SEVENZIP_VERSION}}", $env:SEVENZIP_VERSION)
+          $notices = $notices.Replace("{{SEVENZIP_TAG_URL}}", $env:SEVENZIP_TAG_URL)
+          $notices = $notices.Replace("{{SEVENZIP_SOURCE_URL}}", $env:SEVENZIP_SOURCE_URL)
+          $notices = $notices.Replace("{{YEAR}}", $year)
+          $noticesPath = Join-Path (Get-Location) "release\THIRD_PARTY_NOTICES.md"
+          [System.IO.File]::WriteAllText($noticesPath, $notices, [System.Text.UTF8Encoding]::new($false))
           Compress-Archive -Path release\* -DestinationPath $zip -Force
           "zip=$zip" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           Write-Host "zip=$zip"
+
+      - name: Verify packaged 7-Zip
+        shell: pwsh
+        run: |
+          $smoke = Join-Path $env:RUNNER_TEMP "release-smoke"
+          if (Test-Path $smoke) { Remove-Item -Recurse -Force $smoke }
+          Expand-Archive -Path "${{ steps.package.outputs.zip }}" -DestinationPath $smoke -Force
+          foreach ($rel in @("backuper.exe", "7z\7z.exe", "7z\7z.dll", "7z\License.txt",
+                             "LICENSE", "LGPL-2.1.txt", "THIRD_PARTY_NOTICES.md")) {
+            if (-not (Test-Path (Join-Path $smoke $rel))) {
+              throw "Release archive is missing $rel"
+            }
+          }
+          if (Test-Path (Join-Path $smoke "7z\Rar.exe")) {
+            throw "Release archive must not contain Rar.exe"
+          }
+          & (Join-Path $smoke "backuper.exe") diagnose --archiver 7z
+          if ($LASTEXITCODE -ne 0) {
+            throw "Bundled 7-Zip diagnostic failed (exit $LASTEXITCODE)"
+          }
 
       - name: Create sha256
         shell: pwsh

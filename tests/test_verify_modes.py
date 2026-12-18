@@ -72,10 +72,10 @@ def test_sha256_mode_hashes_without_rar(job, monkeypatch, capsys):
     job.make_source(a="x")
     assert run_cli(["full", job.dir]) == 0
 
-    def _no_rar(_path):
-        raise FileNotFoundError("Rar.exe deliberately unavailable")
+    def _no_archiver(*_args):
+        pytest.fail("sha256-only verification must not resolve an archiver")
 
-    monkeypatch.setattr(runner_module, "find_rar", _no_rar)
+    monkeypatch.setattr(runner_module, "_resolve_archiver", _no_archiver)
     capsys.readouterr()
 
     assert run_cli(["verify", job.dir, "--check", "sha256"]) == 0

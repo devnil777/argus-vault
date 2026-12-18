@@ -40,6 +40,8 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from backuper.archive_backend import FORMATS
+
 SCHEMA_VERSION = 1
 # NOTE: SCHEMA_VERSION deliberately stays at 1 despite the encryption
 # envelope: its fields (see Manifest) are strictly ADDITIVE and OPTIONAL --
@@ -260,7 +262,7 @@ class Snapshot:
 
 _MANIFEST_KEYS: tuple[str, ...] = (
     "schema_version", "manifest_id", "filename", "archive_type", "created_utc",
-    "config_name", "config_sha256", "script_version", "rar_version", "sources",
+    "config_name", "config_sha256", "script_version", "sources",
     "base_full", "previous_manifest_id", "previous_filename", "excludes",
     "added_empty_dirs", "counters",
 )
@@ -282,7 +284,8 @@ class Manifest:
     config_name: str            # "config.yaml"
     config_sha256: str          # sha256 hex of the raw config.yaml bytes in the archive
     script_version: str
-    rar_version: str
+    rar_version: str            # historical constructor name for all archivers
+    archive_format: str = field(default="rar", kw_only=True)
     sources: list[str]          # single-element list: the source dir as configured
     base_full: str | None       # epoch's full archive filename; None for full
     previous_manifest_id: str | None
@@ -298,13 +301,21 @@ class Manifest:
     # crypto.WrappedKey.to_json() dicts: the DEK wrapped for each recipient.
     wrapped_keys: list[dict] | None = field(default=None, kw_only=True)
 
+    @property
+    def archiver_version(self) -> str:
+        return self.rar_version
+
     def to_json(self) -> dict:
-        """All legacy keys present; None serializes as explicit null (UTF-8 friendly).
+        """Preserve RAR v1 key names and order; other formats identify themselves.
 
         The encryption-envelope fields (encryption/wrapped_keys) are
         included ONLY when set, so legacy unencrypted manifests gain no
         extra keys at all. A legacy ``signing_key_id`` is never emitted.
         """
+        version_fields = (
+            {"rar_version": self.rar_version} if self.archive_format == "rar" else
+            {"archive_format": self.archive_format, "archiver_version": self.archiver_version}
+        )
         d: dict = {
             "schema_version": self.schema_version,
             "manifest_id": self.manifest_id,
@@ -314,7 +325,7 @@ class Manifest:
             "config_name": self.config_name,
             "config_sha256": self.config_sha256,
             "script_version": self.script_version,
-            "rar_version": self.rar_version,
+            **version_fields,
             "sources": list(self.sources),
             "base_full": self.base_full,
             "previous_manifest_id": self.previous_manifest_id,
@@ -338,11 +349,15 @@ class Manifest:
             raise ValueError(
                 f"unsupported manifest schema_version {d.get('schema_version')!r} "
                 f"(expected {SCHEMA_VERSION})")
-        missing = [k for k in _MANIFEST_KEYS if k not in d]
+        fmt = d.get("archive_format", "rar")
+        if fmt not in FORMATS:
+            raise ValueError(f"unsupported manifest archive_format {fmt!r}")
+        version_key = "rar_version" if fmt == "rar" else "archiver_version"
+        missing = [k for k in (*_MANIFEST_KEYS, version_key) if k not in d]
         if missing:
             raise ValueError(f"manifest is missing required key(s): {', '.join(missing)}")
         for key in ("manifest_id", "filename", "archive_type", "created_utc",
-                    "config_name", "config_sha256", "script_version", "rar_version"):
+                    "config_name", "config_sha256", "script_version", version_key):
             if not isinstance(d[key], str):
                 raise ValueError(f"manifest field {key!r} must be a string, got {d[key]!r}")
         if d["archive_type"] not in ("full", "diff"):
@@ -350,6 +365,10 @@ class Manifest:
         for key in ("base_full", "previous_manifest_id", "previous_filename"):
             if d[key] is not None and not isinstance(d[key], str):
                 raise ValueError(f"manifest field {key!r} must be a string or null, got {d[key]!r}")
+        for key in ("filename", "base_full", "previous_filename"):
+            name = d[key]
+            if name is not None and Path(name).suffix.lower() != f".{fmt}":
+                raise ValueError(f"manifest {key} {name!r} does not match archive_format {fmt!r}")
         sources = d["sources"]
         if not isinstance(sources, list) or any(not isinstance(x, str) for x in sources):
             raise ValueError(f"manifest 'sources' must be a list of strings, got {sources!r}")
@@ -385,7 +404,8 @@ class Manifest:
             config_name=d["config_name"],
             config_sha256=d["config_sha256"],
             script_version=d["script_version"],
-            rar_version=d["rar_version"],
+            rar_version=d[version_key],
+            archive_format=fmt,
             sources=list(sources),
             base_full=d["base_full"],
             previous_manifest_id=d["previous_manifest_id"],

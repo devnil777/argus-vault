@@ -58,14 +58,14 @@ __all__ = [
     "key_id_for_public",
     "canonical_public_pem",
     "generate_archive_password",
+    "password_for_archive",
     "password_for_rar",
     "wrap_key",
     "unwrap_key",
     "WrappedKey",
 ]
 
-# 32 random bytes -> 64-char lowercase hex, comfortably above RAR's
-# practical password limits and printable over stdin without quoting.
+# 32 random bytes -> 64 lowercase hex characters, printable over stdin.
 DEK_SIZE = 32
 
 # Literal algorithm tag stored alongside wrapped keys so manifests are
@@ -186,7 +186,7 @@ def load_private_pem(data: bytes) -> PrivateKey:
 
 
 # ---------------------------------------------------------------------------
-# DEK generation and RAR password derivation
+# DEK generation and archive password derivation
 # ---------------------------------------------------------------------------
 
 def generate_archive_password() -> bytes:
@@ -194,8 +194,8 @@ def generate_archive_password() -> bytes:
     return secrets.token_bytes(DEK_SIZE)
 
 
-def password_for_rar(dek: bytes) -> bytes:
-    """Derive the exact password bytes handed to RAR: 64-char lowercase hex.
+def password_for_archive(dek: bytes) -> bytes:
+    """Derive the archive password as 64 lowercase hexadecimal ASCII bytes.
 
     Injective and constant for a given DEK, so the ``(DEK, password)`` pair
     round-trips: whoever holds the unwrapped DEK reconstructs the same
@@ -204,6 +204,9 @@ def password_for_rar(dek: bytes) -> bytes:
     if len(dek) != DEK_SIZE:
         raise KeyFormatError(f"expected a {DEK_SIZE}-byte DEK, got {len(dek)}")
     return dek.hex().encode("ascii")
+
+
+password_for_rar = password_for_archive
 
 
 # ---------------------------------------------------------------------------

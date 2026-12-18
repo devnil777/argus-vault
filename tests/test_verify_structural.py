@@ -1,10 +1,11 @@
 """Pure unit tests for backuper.verify._structural_check (no RAR required)."""
 
 import hashlib
+from types import SimpleNamespace
 
 from backuper import verify
 from backuper.archiver import SERVICE_MEMBERS_FULL
-from backuper.models import Manifest, Snapshot
+from backuper.models import ENCRYPTION_DATA, Manifest, Snapshot
 
 
 def _config_bytes() -> bytes:
@@ -68,3 +69,14 @@ def test_structural_check_config_sha_wrong(monkeypatch):
     problems = _run(monkeypatch, "f" * 64)
     assert len(problems) == 1
     assert "config_sha256" in problems[0]
+
+
+def test_7z_encrypted_manifest_rejects_plain_user_file(tmp_path):
+    manifest = _make_manifest(hashlib.sha256(_config_bytes()).hexdigest())
+    manifest.encryption = ENCRYPTION_DATA
+    entries = [{"Name": "data.txt", "Type": "File", "Size": "1", "Encrypted": "-"}]
+    problems = verify._structural_check(
+        SimpleNamespace(format="7z"), tmp_path / "archive.7z", manifest,
+        Snapshot(files=[], empty_dirs=[]), None, entries,
+    )
+    assert any("data.txt" in p and "Encrypted" in p for p in problems)

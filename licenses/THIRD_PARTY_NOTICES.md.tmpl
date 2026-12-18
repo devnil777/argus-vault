@@ -1,0 +1,47 @@
+# Third-Party Notices
+
+This release bundles the following unmodified third-party software:
+
+## 7-Zip {{SEVENZIP_VERSION}} (Windows x64)
+
+- Copyright (C) 1999-{{YEAR}} Igor Pavlov.
+- Project: https://github.com/ip7z/7zip
+- Release: {{SEVENZIP_TAG_URL}}
+- Source code for this release: {{SEVENZIP_SOURCE_URL}}
+- Bundled files: `7z\7z.exe` and `7z\7z.dll` (unmodified files from the official
+  x64 distribution), and `7z\License.txt` (license information shipped with
+  7-Zip).
+- Full GNU LGPL 2.1 text: `LGPL-2.1.txt`.
+
+7-Zip is distributed under the GNU Lesser General Public License (LGPL)
+version 2.1 or later (the "GNU LGPL"), with the following exceptions and
+additions:
+
+- `7z.dll` includes code under the GNU LGPL with the unRAR license restriction,
+  and code under the BSD 3-clause and BSD 2-clause licenses;
+- other files are under the GNU LGPL.
+
+See `7z\License.txt` for the complete upstream license information.
+
+### unRAR license restriction
+
+The decompression engine for RAR archives was developed using source code of
+the unRAR program. All copyrights to original unRAR code are owned by
+Alexander Roshal. The license for original unRAR code has the following
+restriction:
+
+> The unRAR sources cannot be used to re-create the RAR compression algorithm,
+> which is proprietary. Distribution of modified unRAR sources in separate
+> form or as a part of other software is permitted, provided that it is
+> clearly stated in the documentation and source comments that the code may
+> not be used to develop a RAR (WinRAR) compatible archiver.
+
+`backuper` does not use 7-Zip to create RAR archives and does not include
+RARLAB software.
+
+## RARLAB RAR
+
+`Rar.exe` and other RARLAB files are proprietary and are **not** included in
+this release. If you choose the RAR archiver, you must obtain `Rar.exe`
+separately and comply with its license (including any trial-version terms or a
+separate RARLAB license).

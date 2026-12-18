@@ -2,7 +2,7 @@
 
 The runner layer wires everything together:
 
-- preflight (Rar.exe location, job/source directory layout),
+- preflight (archiver location, job/source directory layout),
 - the job lock held for the duration of a run,
 - scan -> diff -> manifest/spec construction,
 - :func:`backuper.archiver.create_archive` for the actual archive work,
@@ -28,7 +28,18 @@ import uuid
 from collections.abc import Iterable
 from pathlib import Path
 
+import yaml
+
 from backuper import __version__, archiver, chain, crypto, diffing, runlog
+from backuper.archive_backend import (
+    FORMATS,
+    ArchiveRunner,
+    backend_for_format,
+    format_of,
+    read_service_member,
+    resolve,
+    winapi_path,
+)
 from backuper.archiver import CreateSpec
 from backuper.config import (
     CONFIG_NAME,
@@ -41,12 +52,12 @@ from backuper.config import (
     rewrite_config_with_public_keys,
 )
 from backuper.errors import (
+    ArchiveError,
     BackuperError,
     ConfigError,
     EpochError,
     NoOpResult,
     PreflightError,
-    RarError,
     VerificationError,
 )
 from backuper.lock import JobLock
@@ -57,13 +68,6 @@ from backuper.models import (
     ns_to_iso,
 )
 from backuper.progress import CounterProgress, ScanProgress, fmt_duration
-from backuper.rar_runner import (
-    RarRunner,
-    find_rar,
-    rar_version,
-    read_service_member,
-    winapi_path,
-)
 from backuper.scanner import ProbeResult, ScanStats, leaves, probe_snapshot, scan_source
 from backuper.verify import print_reports, verify_archive, verify_chain
 
@@ -74,24 +78,24 @@ from backuper.verify import print_reports, verify_archive, verify_chain
 def _abs_dir(job_dir: Path) -> Path:
     """Normalize a job dir to an absolute path.
 
-    Archive targets are handed to Rar.exe as literal paths while RAR itself
+    Archive targets are handed to the archiver as literal paths while it
     runs with cwd=staging/source, so a relative job dir would resolve against
     the wrong cwd (exit 9, "cannot find the path").
     """
     return Path(os.path.abspath(job_dir))
 
 
-def _resolve_runner(rar_path: str | None) -> tuple[RarRunner, str]:
-    """Locate Rar.exe and probe its version (PreflightError on failure)."""
-    try:
-        path = find_rar(rar_path)
-        runner = RarRunner(path)
-        version = rar_version(runner)
-    except FileNotFoundError as exc:
-        raise PreflightError(str(exc)) from exc
-    except RuntimeError as exc:
-        raise PreflightError(f"RAR version probe failed: {exc}") from exc
-    return runner, version
+def _resolve_runner(rar_path: str | None) -> tuple[ArchiveRunner, str]:
+    """Compatibility entry point for RAR jobs."""
+    return resolve("rar", rar_path)
+
+
+def _resolve_archiver(
+    fmt: str, rar_path: str | None, seven_zip_path: str | None,
+) -> tuple[ArchiveRunner, str]:
+    if fmt == "rar":
+        return _resolve_runner(rar_path)
+    return resolve(fmt, seven_zip_path)
 
 
 def _preflight_layout(
@@ -170,13 +174,8 @@ def _bump_ts(ts: str) -> str:
 
 def _name_variants(base: str) -> list[str]:
     """Every file name an archive with this base name may have produced."""
-    return [
-        f"{base}.rar",
-        f"{base}.rar.sha256",
-        f"{base}.rar.log",
-        f"{base}_failed.log",
-        f"{base}_nothing.log",
-    ]
+    names = [f"{base}.{fmt}{suffix}" for fmt in FORMATS for suffix in ("", ".sha256", ".log")]
+    return [*names, f"{base}_failed.log", f"{base}_nothing.log"]
 
 
 def _free_archive_ts(epoch_dir: Path, archive_type: str) -> str:
@@ -233,14 +232,12 @@ def _pick_full_epoch(job_dir: Path) -> tuple[str, Path]:
 def _sweep_tmp_files(*dirs: Path) -> None:
     """Best-effort deletion of stale leftovers (startup sweep).
 
-    Removes unfinished ``*.rar.tmp`` archives and RAR's archive-modification
-    work files (``__rar_*.rartemp``; ``-w`` pins them next to the archive
-    and a killed run leaves one behind). Repair leftovers (``fixed.*`` /
+    Removes unfinished archives and backend work files. Repair leftovers (``fixed.*`` /
     ``rebuilt.*``) are NOT deleted here: they are excluded from the chain
     via ``chain.epoch_archives`` instead, so a user's ``fixed.*`` artifact
     is never destroyed. ``verify --fix`` cleans its own repair leftovers.
     """
-    patterns = ("*.rar.tmp", "__rar_*.rartemp")
+    patterns = [pattern for fmt in FORMATS for pattern in backend_for_format(fmt).TEMP_PATTERNS]
     for d in dirs:
         try:
             if not d.is_dir():
@@ -260,6 +257,7 @@ def _config_summary(cfg: Config) -> list[str]:
     return [
         "config summary:",
         f"  source                 : {cfg.source}",
+        f"  archiver               : {cfg.archiver}",
         f"  exclude_extensions     : {cfg.exclude_extensions}",
         f"  exclude_dirs           : {cfg.exclude_dirs}",
         f"  lock_check_extensions  : {cfg.lock_check_extensions}",
@@ -284,7 +282,7 @@ def _write_failed_log(
     # Hardening (stage 1.3): if the archive was already committed, do not
     # write a failed-run log over it (the post-commit boundary swallows the
     # exception instead, but this guards against unexpected escapes).
-    committed_archive = target_dir / f"{ts}_{archive_type}.rar"
+    committed_archive = target_dir / f"{ts}_{archive_type}.{cfg.archiver}"
     if os.path.lexists(winapi_path(committed_archive)):
         print(f"warning: archive {committed_archive.name} already committed; "
               f"failed-run log suppressed", file=sys.stderr)
@@ -292,7 +290,7 @@ def _write_failed_log(
     lines = [
         "backuper run failed",
         "===================",
-        f"attempted archive : {ts}_{archive_type}.rar",
+        f"attempted archive : {committed_archive.name}",
         f"started (UTC)     : {ns_to_iso(time.time_ns())}",
         f"stage             : {stage}",
         f"error             : {message}",
@@ -323,7 +321,7 @@ def _write_failed_log(
         print(f"warning: could not write failed-run log {path}: {log_exc}", file=sys.stderr)
 
 
-def _mismatch_warning_for_full(runner: RarRunner, job_dir: Path, cfg: Config) -> str | None:
+def _mismatch_warning_for_full(runner: ArchiveRunner, job_dir: Path, cfg: Config) -> str | None:
     """Best-effort job-config-vs-latest-archive mismatch warning for full runs.
 
     Any epoch-layer problem (no epochs, unreadable tip) silently skips the
@@ -332,6 +330,8 @@ def _mismatch_warning_for_full(runner: RarRunner, job_dir: Path, cfg: Config) ->
     try:
         epoch_dir = chain.latest_epoch(job_dir)
         tip = chain.tip_archive(epoch_dir)
+        if format_of(tip) != cfg.archiver:
+            return f"warning: changing archive format from {format_of(tip)} to {cfg.archiver}"
         embedded = chain.load_embedded_config(runner, tip)
     except EpochError:
         return None
@@ -423,7 +423,7 @@ def _probe_phase(snapshot: Snapshot, source: Path, candidates: Iterable[str],
                  *, tolerate_shared: bool,
                  stats: ScanStats | None = None,
                  label: str = "probing") -> tuple[ProbeResult, float]:
-    """Probe ``candidates`` for RAR-compatible sharing with live progress.
+    """Probe ``candidates`` for sharing conflicts with live progress.
 
     Returns the result and the elapsed seconds; the caller prints the
     one-line summary via :func:`_print_probe_summary` AFTER the scan summary,
@@ -467,7 +467,7 @@ def _diff_probe_candidates(delta: diffing.DiffResult, *, allow_shared: bool,
     """Diff-run candidates.
 
     With ``allow_shared`` (the feature enabled) every added file is probed so
-    a shared one is skipped instead of failing the RAR run. Otherwise only
+    a shared one is skipped instead of failing the archive run. Otherwise only
     the configured lock-check extensions are probed, as before.
     """
     if allow_shared:
@@ -506,6 +506,9 @@ _CONFIG_TEMPLATE = """\
 # Exactly ONE source directory (absolute path, required before the first full).
 source: {source}
 
+# Archive format: 7z or rar. Changing it requires a new full epoch.
+archiver: 7z
+
 # File extensions excluded from the backup (case-insensitive, ".tmp" form).
 exclude_extensions: [".tmp"]
 
@@ -515,24 +518,22 @@ exclude_extensions: [".tmp"]
 exclude_dirs: []
 
 # File extensions probed for locks before archiving; locked/shared files are
-# recorded as "skipped" and retried by the next diff. The probe is
-# RAR-compatible (a process holding the file open for writing counts).
+# recorded as "skipped" and retried by the next diff.
 lock_check_extensions: []
 
 # diff only, optional (default: false). true = tolerate files another
-# process holds open: skip them instead of failing the diff (RAR would
-# otherwise exit with code 6). false = fail as before. Unset = inherit the
+# process holds open: skip them instead of failing the diff. Unset = inherit the
 # value embedded in the archive config, then false. Overridable per run:
 # --allow-shared-files / --no-allow-shared-files.
 # allow_shared_files: true
 
-# RAR compression level, 0 (store) .. 5 (best). Default: 3.
+# Compression level, 0 (store) .. 5 (best). Default: 3.
 compression: 3
 """
 
 
 def cmd_init(job_dir: Path, source: str | None, *, generate_keys: bool = False) -> int:
-    """Create a job directory with a config.yaml template (no RAR involved).
+    """Create a job directory with a config.yaml template.
 
     With ``--generate-keys`` the keygen flow runs right after the template
     is written (the same shared function as ``backuper keygen``), so the
@@ -660,13 +661,14 @@ def extract_archive_password(
     keys_dir: Path | None = None,
     *,
     rar_path: str | None = None,
+    seven_zip_path: str | None = None,
     recipient_private_key_path: str | None = None,
 ) -> bytes:
     """Unwrap the archive password of an encrypted archive.
 
     Reads the UNENCRYPTED ``.backup/manifest.json`` member, unwraps the DEK
     with the recipient private key and returns the exact password bytes
-    handed to RAR (``password_for_rar(dek)``: 64 lowercase hex characters).
+    handed to the archiver (64 lowercase hex characters).
     Errors raise :class:`BackuperError` subclasses; the password itself is
     never part of any message.
 
@@ -682,11 +684,11 @@ def extract_archive_password(
 
     # Manifest first: "archive is not encrypted" must be reported regardless
     # of what the job config / key files look like.
-    runner, _ = _resolve_runner(rar_path)
+    runner, _ = _resolve_archiver(format_of(archive_path), rar_path, seven_zip_path)
     try:
         raw_manifest = read_service_member(runner, archive_path, ".backup/manifest.json")
     except RuntimeError as exc:
-        raise RarError(f"cannot read .backup/manifest.json from {archive_path}: {exc}") from exc
+        raise ArchiveError(f"cannot read .backup/manifest.json from {archive_path}: {exc}") from exc
     try:
         manifest = Manifest.from_json(json.loads(raw_manifest.decode("utf-8")))
     except (ValueError, UnicodeDecodeError) as exc:
@@ -747,7 +749,7 @@ def extract_archive_password(
         raise ConfigError(f"cannot read recipient private key {priv_path}: {exc}") from exc
     try:
         dek = crypto.unwrap_key(priv_pem, wrapped)
-        password = crypto.password_for_rar(dek)
+        password = crypto.password_for_archive(dek)
     except crypto.CryptoError as exc:
         raise ConfigError(f"cannot decrypt the archive password: {exc}") from exc
     return password
@@ -757,6 +759,7 @@ def cmd_password(
     archive: Path,
     *,
     rar_path: str | None = None,
+    seven_zip_path: str | None = None,
     keys_dir: str | None = None,
     recipient_private_key_path: str | None = None,
 ) -> int:
@@ -770,7 +773,7 @@ def cmd_password(
         raise PreflightError(f"archive not found: {archive_path}")
     resolved_keys_dir = Path(keys_dir) if keys_dir is not None else None
     password = extract_archive_password(
-        archive_path, resolved_keys_dir, rar_path=rar_path,
+        archive_path, resolved_keys_dir, rar_path=rar_path, seven_zip_path=seven_zip_path,
         recipient_private_key_path=recipient_private_key_path)
     print(password.decode("ascii"))  # exactly one line, nothing else
     return 0
@@ -781,10 +784,9 @@ def cmd_password(
 # ---------------------------------------------------------------------------
 
 def cmd_full(job_dir: Path, rar_path: str | None, *, progress: bool = True,
-             dry_run: bool = False) -> int:
+             dry_run: bool = False, seven_zip_path: str | None = None) -> int:
     """Start a new epoch: scan the configured source and store a full archive."""
     job_dir = _abs_dir(job_dir)
-    runner, rar_v = _resolve_runner(rar_path)
 
     if not dry_run:  # a dry run must not leave a job dir behind
         try:
@@ -793,6 +795,7 @@ def cmd_full(job_dir: Path, rar_path: str | None, *, progress: bool = True,
             raise PreflightError(
                 f"cannot create job directory {job_dir}: {exc}") from exc
     cfg = load_config(job_dir / CONFIG_NAME)
+    runner, version = _resolve_archiver(cfg.archiver, rar_path, seven_zip_path)
     _print_config_encryption_status(cfg)
     _warn_private_keys_next_to_config(job_dir / CONFIG_NAME)
     _preflight_layout(job_dir, cfg.source, create_job_dir=False, need_job_config=True)
@@ -844,13 +847,14 @@ def cmd_full(job_dir: Path, rar_path: str | None, *, progress: bool = True,
             empty_dirs_to_add = leaves(snapshot.empty_dirs)
             manifest = Manifest(
                 manifest_id=str(uuid.uuid4()),
-                filename=f"{ts}_full.rar",
+                filename=f"{ts}_full.{cfg.archiver}",
                 archive_type="full",
                 created_utc=started_utc,
                 config_name=CONFIG_NAME,
                 config_sha256=hashlib.sha256(cfg.raw_bytes).hexdigest(),
                 script_version=__version__,
-                rar_version=rar_v,
+                rar_version=version,
+                archive_format=cfg.archiver,
                 sources=[str(cfg.source)],
                 base_full=None,
                 previous_manifest_id=None,
@@ -899,7 +903,7 @@ def cmd_full(job_dir: Path, rar_path: str | None, *, progress: bool = True,
             _write_failed_log(job_dir, epoch_dir, ts, "full", stage,
                               "interrupted by user", warnings, cfg, None)
             return 2
-        except (RarError, VerificationError) as exc:
+        except (ArchiveError, VerificationError) as exc:
             _write_failed_log(job_dir, epoch_dir, ts, "full", stage,
                               str(exc), warnings, cfg, exc)
             raise
@@ -909,7 +913,7 @@ def cmd_full(job_dir: Path, rar_path: str | None, *, progress: bool = True,
                               str(exc), warnings, cfg, exc)
             raise
         except OSError as exc:
-            err = RarError(f"{stage} failed: {exc}")
+            err = ArchiveError(f"{stage} failed: {exc}")
             _write_failed_log(job_dir, epoch_dir, ts, "full", stage,
                               str(err), warnings, cfg, exc)
             raise err from exc
@@ -986,8 +990,8 @@ def _resolve_epoch_keys(
             f"unencrypted job config or start a new full epoch")
 
 
-def _prepare_diff_base(job_dir: Path, epoch: str | None, runner: RarRunner,
-                      job_cfg: Config | None, *, sweep: bool = False):
+def _prepare_diff_base(job_dir: Path, epoch: str | None, job_cfg: Config | None,
+                       rar_path: str | None, seven_zip_path: str | None, *, sweep: bool = False):
     '''Resolve epoch/full/tip/base/operative config for one diff run.
 
     sweep=True runs the startup sweep inside the caller's lock context
@@ -1003,6 +1007,14 @@ def _prepare_diff_base(job_dir: Path, epoch: str | None, runner: RarRunner,
         _sweep_tmp_files(job_dir, epoch_dir)
     full = chain.epoch_full_or_none(epoch_dir)
     tip = chain.tip_archive(epoch_dir)
+    fmt = format_of(tip)
+    # An omitted key defaults to rar for full, but does not request a format
+    # change when continuing an existing epoch.
+    if job_cfg is not None and job_cfg.archiver != fmt and "archiver" in yaml.safe_load(job_cfg.raw_bytes):
+        raise EpochError(
+            f"archiver mismatch: {job_cfg_path} specifies {job_cfg.archiver} but "
+            f"epoch tip {tip.name} uses {fmt}; restore archiver: {fmt} or start a new full epoch")
+    runner, version = _resolve_archiver(fmt, rar_path, seven_zip_path)
     base = chain.check_base_archive(runner, tip)
     if full is None:
         print(f"warning: epoch {epoch_dir.name} has no full archive; the diff chain "
@@ -1018,6 +1030,8 @@ def _prepare_diff_base(job_dir: Path, epoch: str | None, runner: RarRunner,
         operative = config_from_bytes(base.config_bytes)
     except ConfigError as exc:
         raise EpochError(f"embedded config of {tip.name} is invalid: {exc}") from exc
+    if operative.archiver != fmt:
+        operative = dataclasses.replace(operative, archiver=fmt)
     # Strict gate: runs before any scanning/archiving and also under --dry-run.
     _resolve_epoch_keys(tip, base.manifest, operative, job_cfg, job_cfg_path)
     _print_config_encryption_status(operative)
@@ -1025,7 +1039,7 @@ def _prepare_diff_base(job_dir: Path, epoch: str | None, runner: RarRunner,
         raise EpochError(f"manifest of {tip.name} lists no sources")
     source = Path(base.manifest.sources[0])
     _preflight_layout(job_dir, source, create_job_dir=False, need_job_config=False)
-    return epoch_dir, full, tip, base, operative, source
+    return epoch_dir, full, tip, base, operative, source, runner, version
 
 
 # ---------------------------------------------------------------------------
@@ -1037,13 +1051,13 @@ def cmd_diff(
     epoch: str | None,
     rar_path: str | None,
     *,
+    seven_zip_path: str | None = None,
     progress: bool = True,
     dry_run: bool = False,
     allow_shared_files: bool | None = None,
 ) -> int:
     """Append a diff archive to the tip of the chosen (or latest) epoch."""
     job_dir = _abs_dir(job_dir)
-    runner, rar_v = _resolve_runner(rar_path)
 
     if not job_dir.is_dir():
         raise PreflightError(f"job directory not found: {job_dir}")
@@ -1051,19 +1065,13 @@ def cmd_diff(
     _warn_private_keys_next_to_config(job_cfg_path)
 
     # job config is optional for a diff: the archive's embedded config rules
-    job_cfg: Config | None = None
-    if job_cfg_path.is_file():
-        try:
-            job_cfg = load_config(job_cfg_path)
-        except ConfigError as exc:
-            print(f"warning: job config is invalid, ignoring it ({exc}); "
-                  f"the archive config is used", file=sys.stderr)
+    job_cfg = load_config(job_cfg_path) if job_cfg_path.is_file() else None
 
     # Dry run and real run share the same base resolution; only the real run
     # takes the job lock and sweeps before tip selection.
     if dry_run:
-        epoch_dir, full, tip, base, operative, source = _prepare_diff_base(
-            job_dir, epoch, runner, job_cfg, sweep=False)
+        _, _, _, base, operative, source, _, _ = _prepare_diff_base(
+            job_dir, epoch, job_cfg, rar_path, seven_zip_path, sweep=False)
         snapshot, stats, _warnings, scan_elapsed = _scan_phase(source, operative)
         delta = diffing.compute_diff(base.snapshot, snapshot)
         allow_shared = resolve_allow_shared_files(
@@ -1089,8 +1097,8 @@ def cmd_diff(
     lock = JobLock(job_dir)
     lock.acquire()
     try:
-        epoch_dir, full, tip, base, operative, source = _prepare_diff_base(
-            job_dir, epoch, runner, job_cfg, sweep=True)
+        epoch_dir, full, tip, base, operative, source, runner, version = _prepare_diff_base(
+            job_dir, epoch, job_cfg, rar_path, seven_zip_path, sweep=True)
         ts = _free_archive_ts(epoch_dir, "diff")
 
         stage = "scan"
@@ -1118,7 +1126,7 @@ def cmd_diff(
             _print_scan_summary(snapshot, stats, scan_elapsed)
             _print_probe_summary(probe_result, probe_elapsed)
             if delta.is_no_op:
-                _write_nothing_log(epoch_dir, ts, rar_v, source, tip, warnings)
+                _write_nothing_log(epoch_dir, ts, version, source, tip, warnings)
                 raise NoOpResult(
                     "no changes detected: no new/changed files, no new empty "
                     "dirs, no deletions")
@@ -1130,13 +1138,14 @@ def cmd_diff(
             empty_dirs_to_add = leaves(delta.added_empty_dirs)
             manifest = Manifest(
                 manifest_id=str(uuid.uuid4()),
-                filename=f"{ts}_diff.rar",
+                filename=f"{ts}_diff.{operative.archiver}",
                 archive_type="diff",
                 created_utc=started_utc,
                 config_name=CONFIG_NAME,
                 config_sha256=hashlib.sha256(base.config_bytes).hexdigest(),
                 script_version=__version__,
-                rar_version=rar_v,
+                rar_version=version,
+                archive_format=operative.archiver,
                 sources=[str(source)],
                 base_full=full.name if full is not None else base.manifest.base_full,
                 previous_manifest_id=base.manifest.manifest_id,
@@ -1190,7 +1199,7 @@ def cmd_diff(
             _write_failed_log(job_dir, epoch_dir, ts, "diff", stage,
                               "interrupted by user", warnings, operative, None)
             return 2
-        except (RarError, VerificationError) as exc:
+        except (ArchiveError, VerificationError) as exc:
             _write_failed_log(job_dir, epoch_dir, ts, "diff", stage,
                               str(exc), warnings, operative, exc)
             raise
@@ -1200,7 +1209,7 @@ def cmd_diff(
                               str(exc), warnings, operative, exc)
             raise
         except OSError as exc:
-            err = RarError(f"{stage} failed: {exc}")
+            err = ArchiveError(f"{stage} failed: {exc}")
             _write_failed_log(job_dir, epoch_dir, ts, "diff", stage,
                               str(err), warnings, operative, exc)
             raise err from exc
@@ -1220,7 +1229,7 @@ def cmd_diff(
 def _write_nothing_log(
     epoch_dir: Path,
     ts: str,
-    rar_v: str,
+    version: str,
     source: Path,
     tip: Path,
     warnings: list[str],
@@ -1231,7 +1240,7 @@ def _write_nothing_log(
         "================================",
         f"started (UTC)  : {ns_to_iso(time.time_ns())}",
         f"backuper       : {__version__}",
-        f"rar version    : {rar_v}",
+        f"{format_of(tip) + ' version':<15}: {version}",
         f"source         : {source}",
         f"epoch          : {epoch_dir.name}",
         f"base archive   : {tip.name}",
@@ -1303,18 +1312,19 @@ def cmd_verify(
     fix: bool,
     accept_new_hash: bool = False,
     rar_path: str | None,
+    seven_zip_path: str | None = None,
     recipient_private_key_path: str | None = None,
     check: str | None = None,
 ) -> int:
     """Verify the epoch tip (or the whole chain with linkage checks)."""
-    mode = check or "all"
-    if mode not in ("all", "sha256", "rar", "chain"):
+    mode = "archive" if check == "rar" else check or "all"
+    if mode not in ("all", "sha256", "archive", "chain"):
         raise ConfigError(
-            f"unknown verify check mode {mode!r} (choose sha256, rar or chain)")
+            f"unknown verify check mode {mode!r} (choose sha256, archive, rar or chain)")
     if fix and mode in ("sha256", "chain"):
         raise ConfigError(
-            "--fix requires the rar check (--check rar or the default mode)")
-    if accept_new_hash and mode in ("rar", "chain"):
+            "--fix requires the archive check (--check archive or the default mode)")
+    if accept_new_hash and mode in ("archive", "chain"):
         raise ConfigError(
             "--accept-new-hash requires a sha256 check "
             "(--check sha256 or the default mode)")
@@ -1325,6 +1335,12 @@ def cmd_verify(
     if not job_dir.is_dir():
         raise PreflightError(f"job directory not found: {job_dir}")
     epoch_dir = chain.resolve_epoch(job_dir, epoch)
+    if fix:
+        # Refuse before opening the run log: an unsupported repair must leave
+        # the epoch untouched (no new verify log, no archive changes).
+        fix_fmt = format_of(chain.tip_archive(epoch_dir))
+        if not backend_for_format(fix_fmt).SUPPORTS_REPAIR:
+            raise EpochError(f"--fix is not supported for {fix_fmt} archives")
 
     header = _verify_run_log_header(
         epoch_dir=epoch_dir, job_dir=job_dir, mode=mode,
@@ -1344,16 +1360,18 @@ def cmd_verify(
         stack.callback(_finish_log)
         stack.enter_context(runlog.tee(log))
         try:
-            # sha256-only single-archive runs need no Rar.exe at all; every
-            # chain verification reads manifests, so it always needs one.
-            needs_rar = not (mode == "sha256" and not chain_mode)
-            rar_runner_obj: RarRunner | None
-            if needs_rar:
-                rar_runner_obj, version = _resolve_runner(rar_path)
-                print(f"rar: {version} "
-                      f"({getattr(rar_runner_obj, 'rar_path', '?')})")
-            else:
-                rar_runner_obj, version = None, "n/a"
+            lock = JobLock(job_dir)
+            lock.acquire()
+            stack.callback(lock.release)
+            tip = chain.tip_archive(epoch_dir)
+            fmt = format_of(tip)
+            if fix and not backend_for_format(fmt).SUPPORTS_REPAIR:
+                raise EpochError(f"--fix is not supported for {fmt} archives")
+            # Every chain check reads manifests; a hash-only tip check does not.
+            runner: ArchiveRunner | None = None
+            if chain_mode or mode != "sha256":
+                runner, version = _resolve_archiver(fmt, rar_path, seven_zip_path)
+                print(f"{fmt}: {version} ({runner.path})")
 
             # Encrypted-archive wiring (unencrypted jobs verify exactly as
             # before): the recipient PRIVATE key is read from the explicit
@@ -1378,7 +1396,7 @@ def cmd_verify(
                               file=sys.stderr)
                     else:
                         recipient_key_id = cfg.recipient_key_id
-                if mode in ("all", "rar"):
+                if mode in ("all", "archive"):
                     priv_path: Path | None = None
                     if recipient_private_key_path is not None:
                         priv_path = Path(recipient_private_key_path)
@@ -1394,27 +1412,23 @@ def cmd_verify(
                                 f"cannot read the recipient private key "
                                 f"{priv_path}: {exc}") from exc
 
-            raw_sink = log.raw_rar if log is not None else None
-            lock = JobLock(job_dir)
-            lock.acquire()
-            try:
-                if chain_mode:
-                    reports = verify_chain(
-                        rar_runner_obj, epoch_dir, fix=fix,
-                        accept_new_hash=accept_new_hash,
-                        recipient_private_pem=recipient_private_pem,
-                        recipient_key_id=recipient_key_id,
-                        check=mode, raw_sink=raw_sink)
-                else:
-                    tip = chain.tip_archive(epoch_dir)
-                    reports = [verify_archive(
-                        rar_runner_obj, tip, fix=fix,
-                        accept_new_hash=accept_new_hash,
-                        recipient_private_pem=recipient_private_pem,
-                        recipient_key_id=recipient_key_id,
-                        check=mode, raw_sink=raw_sink)]
-            finally:
-                lock.release()
+            raw_sink = log.raw_archive if log is not None else None
+            verify_mode = "rar" if mode == "archive" else mode
+            if chain_mode:
+                assert runner is not None  # chain checks always read manifests
+                reports = verify_chain(
+                    runner, epoch_dir, fix=fix,
+                    accept_new_hash=accept_new_hash,
+                    recipient_private_pem=recipient_private_pem,
+                    recipient_key_id=recipient_key_id,
+                    check=verify_mode, raw_sink=raw_sink)
+            else:
+                reports = [verify_archive(
+                    runner, tip, fix=fix,
+                    accept_new_hash=accept_new_hash,
+                    recipient_private_pem=recipient_private_pem,
+                    recipient_key_id=recipient_key_id,
+                    check=verify_mode, raw_sink=raw_sink)]
 
             _print_manifest_encryption_status(reports)
             # The legacy per-archive printer labels every non-failure "OK",
@@ -1430,7 +1444,8 @@ def cmd_verify(
                             and getattr(tip_report, "sha256_status", None) == "OK"
                             and getattr(tip_report, "rar_status", None) == "OK"):
                         print("Files PARTIAL (use --chain for exact comparison); "
-                              f"SHA256 + RAR only: 1 archive(s) verified OK {tip_report.archive.name}")
+                              f"SHA256 + {_format_label(fmt)} only: 1 archive(s) verified OK "
+                              f"{tip_report.archive.name}")
                 notes = dict.fromkeys(note for r in reports for note in getattr(r, "notes", ()))
                 for note in notes:
                     print(f"note: {note}")
@@ -1467,10 +1482,15 @@ def _verify_partial(report) -> bool:
     )
 
 
+def _format_label(fmt: str) -> str:
+    return "RAR" if fmt == "rar" else fmt
+
+
 def _print_verify_summary(reports, *, epoch: str, chain_mode: bool, mode: str) -> None:
     """Render the final report to both the terminal and the active run-log tee."""
-    header = ("#", "Archive", "Chain", "SHA256", "RAR", "Files")
     reports = sorted(reports, key=lambda r: r.archive.name)
+    fmt = format_of(reports[0].archive)
+    header = ("#", "Archive", "Chain", "SHA256", _format_label(fmt), "Files")
     present_names = {r.archive.name for r in reports}
     missing_names = set()
     if chain_mode:
@@ -1556,9 +1576,10 @@ def _print_verify_summary(reports, *, epoch: str, chain_mode: bool, mode: str) -
         print({
             "all": f"{total} archive(s) verified OK",
             "sha256": f"{total} archive(s) sha256 OK (content and manifest were not verified)",
-            "rar": f"{total} archive(s) verified OK (rar t + structure; sha256 not checked)",
+            "archive": (f"{total} archive(s) verified OK "
+                        f"({backend_for_format(fmt).TEST_LABEL} + structure; sha256 not checked)"),
             "chain": f"chain linkage OK for {total} archive(s) (content not checked)",
-        }[mode])
+        }["archive" if mode == "rar" else mode])
     print(f"Result: {result}")
 
 
@@ -1566,17 +1587,11 @@ def _print_verify_summary(reports, *, epoch: str, chain_mode: bool, mode: str) -
 # list
 # ---------------------------------------------------------------------------
 
-def cmd_list(job_dir: Path, rar_path: str | None = None) -> int:
-    """Print the epochs and their chains; never locks, Rar.exe is optional."""
+def cmd_list(job_dir: Path, rar_path: str | None = None, *, seven_zip_path: str | None = None) -> int:
+    """Print the epochs and their chains; never locks, archivers are optional."""
     job_dir = _abs_dir(job_dir)
     if not job_dir.is_dir():
         raise PreflightError(f"job directory not found: {job_dir}")
-
-    runner: RarRunner | None
-    try:
-        runner = RarRunner(find_rar(rar_path))
-    except FileNotFoundError:
-        runner = None
 
     epochs = chain.list_epochs(job_dir)
     if not epochs:
@@ -1586,6 +1601,7 @@ def cmd_list(job_dir: Path, rar_path: str | None = None) -> int:
         return 0
 
     print(f"job: {job_dir}")
+    runners: dict[str, ArchiveRunner | None] = {}
     for epoch_dir in epochs:
         archives = chain.epoch_archives(epoch_dir)
         try:
@@ -1600,6 +1616,13 @@ def cmd_list(job_dir: Path, rar_path: str | None = None) -> int:
             print("  (no archives)")
             continue
 
+        fmt = format_of(archives[-1])
+        if fmt not in runners:
+            try:
+                runners[fmt], _ = _resolve_archiver(fmt, rar_path, seven_zip_path)
+            except PreflightError:
+                runners[fmt] = None
+        runner = runners[fmt]
         prev_name: str | None = None
         prev_manifest: Manifest | None = None
         for archive in archives:
@@ -1607,15 +1630,15 @@ def cmd_list(job_dir: Path, rar_path: str | None = None) -> int:
                 size = _human_size(archive.stat().st_size)
             except OSError:
                 size = "?"
-            manifest: Manifest | None
+            if runner is None:
+                print(f"  {archive.name}  {size}  UNREADABLE "
+                      f"(manifest unreadable ({fmt} not found))")
+                prev_name, prev_manifest = archive.name, None
+                continue
             try:
                 manifest = chain.load_manifest(runner, archive)
             except EpochError as exc:
-                if runner is None:
-                    print(f"  {archive.name}  {size}  UNREADABLE "
-                          f"(manifest unreadable (rar not found))")
-                else:
-                    print(f"  {archive.name}  {size}  UNREADABLE ({exc})")
+                print(f"  {archive.name}  {size}  UNREADABLE ({exc})")
                 prev_name, prev_manifest = archive.name, None
                 continue
 

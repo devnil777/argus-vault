@@ -1,34 +1,8 @@
-"""Archive creation: staging of the .backup/ service data, the two-step
-``rar a`` run into a ``.tmp`` target, the post-archive cross-check and the
-success log / sha256 sidecar bookkeeping.
+"""Create a temporary archive, verify it, then commit it and write sidecars.
 
-Flow of :func:`create_archive` (every failure mode per task.md):
-
-1. stage the service members in a fresh %TEMP% dir (the runner's startup
-   sweep has already removed leftovers such as RAR's ``__rar_*.rartemp``
-   from the epoch dir — a killed run can leave one behind),
-2. ``rar a`` step 1 adds them into ``<target>.rar.tmp`` (from the staging
-   dir), step 2 adds the user files (cwd = source root) and finishes the
-   archive with ``-qo+ -rr5``; both steps pass ``-w<epoch dir>`` so RAR's
-   archive-modification temp stays in the epoch dir, never on the source,
-3. cross-check the tmp against the snapshot BEFORE renaming (path + size
-   for every file, exact size for service members, strict folder check --
-   this is what catches RAR's silent ``dir\\`` form loss; the listing call
-   carries the archive password when the archive is encrypted),
-4. only on success: rename to ``<target>.rar``, write the ``.sha256``
-   sidecar (failure to write it is a warning, the archive stays valid)
-   and the ``<archive>.log`` success log.
-
-Encryption (``CreateSpec.dek`` set): the readable ``.backup/`` metadata
-stays OPEN (step 1 is never password-protected); the user-file content
-step runs with the RAR password derived from the DEK; the manifest gains
-the ``encryption``/``wrapped_keys`` envelope (the per-archive DEK wrapped
-to the recipient RSA public key) and nothing is signed. The password
-never travels in argv (bare ``-p`` + stdin) and never appears in logs
-(``rar_runner.redact`` scrubs anything that echoes a cmd list).
-
-The tmp file is deleted on any failure/KeyboardInterrupt, so a failed run
-never leaves a half-written archive behind.
+The first step stores readable .backup/ metadata from a clean staging tree.
+Only the second step reads the source and receives the optional DEK-derived
+password. The backend determines whether empty directories need staging.
 """
 
 from __future__ import annotations
@@ -45,9 +19,10 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from backuper import crypto, rar_runner
+from backuper import crypto
+from backuper.archive_backend import ArchiveResult, ArchiveRunner, backend_for, redact, winapi_path
 from backuper.config import Config
-from backuper.errors import EpochError, RarError, VerificationError
+from backuper.errors import ArchiveError, EpochError, VerificationError
 from backuper.models import (
     ENCRYPTION_DATA,
     Manifest,
@@ -56,10 +31,7 @@ from backuper.models import (
     json_bytes_compact,
 )
 from backuper.progress import ArchiveProgress, ByteProgress, fmt_duration
-from backuper.rar_runner import RarResult, RarRunner, winapi_path
 from backuper.scanner import leaves
-
-# Service members stored inside every archive (forward-slash spelling).
 
 
 def space_problem(*, free: int, needed: int) -> str | None:
@@ -67,16 +39,16 @@ def space_problem(*, free: int, needed: int) -> str | None:
 
     ``needed`` is the uncompressed size of what is about to be archived; the
     archive is created directly in the job's epoch dir (no cross-volume move
-    ever happens), so this is purely an upper-bound advisory: +5% for the
-    recovery record. Compression may still fit when the bound does not.
+    ever happens), so this is purely an advisory estimate with a margin
+    for archive overhead. Compression may still fit when the bound does not.
     """
     if needed <= 0:
         return None
-    bound = int(needed * 1.05) + 1_000_000  # rr5 overhead + sidecars margin
+    bound = int(needed * 1.05) + 1_000_000
     if free >= bound:
         return None
     return (f"job disk may run out of space: up to ~{_fmt_bytes(bound)} needed "
-            f"(uncompressed estimate +5% recovery record), only {_fmt_bytes(free)} free")
+            f"(uncompressed estimate +5% overhead), only {_fmt_bytes(free)} free")
 
 
 def _fmt_bytes(num: int) -> str:
@@ -113,10 +85,10 @@ class CreateSpec:
     source: Path
     archive_type: str          # "full" | "diff"
     name_ts: str               # "2026-11-02_030000" (local time)
-    manifest: Manifest         # fully built; filename must be f"{name_ts}_{type}.rar"
+    manifest: Manifest         # fully built; filename must match the selected format
     snapshot: Snapshot         # CURRENT snapshot (embedded as files.json)
     config_bytes: bytes        # raw config.yaml bytes embedded verbatim
-    compression: int           # RAR -m level (from the operative config)
+    compression: int           # compression level from the operative config
     delete_files: list[str] = field(default_factory=list)   # diff only; ignored for full
     delete_dirs: list[str] = field(default_factory=list)    # diff only; ignored for full
     added_empty_dirs: list[str] = field(default_factory=list)  # diff only
@@ -252,21 +224,14 @@ def _delete_list_bytes(paths: list[str]) -> bytes:
     return ("\n".join(p.replace("\\", "/") for p in paths) + "\n").encode("utf-8")
 
 
-def _rar_failure(stage: str, target: Path, res: RarResult,
-                 password: bytes | None = None) -> RarError:
-    """Build the RarError for a failed create step: exit code + last ~40 lines.
-
-    ``password`` (the archive DEK password when the step was encrypted) is
-    redacted out of the embedded output defensively, so the secret can
-    never surface in an error message even if RAR output or arg handling
-    changes later.
-    """
+def _archive_failure(fmt: str, stage: str, target: Path, res: ArchiveResult,
+                     password: bytes | None = None) -> ArchiveError:
+    """Include the exit code and the last 40 nonempty output lines."""
     text = res.stdout() + "\n" + res.stderr()
     lines = [ln for ln in text.splitlines() if ln.strip()]
-    tail = "\n".join(rar_runner.redact(lines[-40:], password))
-    return RarError(
-        f"rar add ({stage}) failed for {target.name}: exit {res.exit_code} "
-        f"({res.exit_description})\noutput tail:\n{tail}")
+    header = (f"{fmt} add ({stage}) failed for {target.name}: exit {res.exit_code} "
+              f"({res.exit_description})\noutput tail:")
+    return ArchiveError("\n".join(redact([header, *lines[-40:]], password)))
 
 
 # ---------------------------------------------------------------------------
@@ -274,7 +239,7 @@ def _rar_failure(stage: str, target: Path, res: RarResult,
 # ---------------------------------------------------------------------------
 
 def split_entries(entries: list[dict]) -> tuple[dict[str, int], set[str], list[str]]:
-    """Split ``rar lt`` entries into files/folders plus duplicate problems.
+    """Split normalized entries into files/folders plus duplicate problems.
 
     Returns ``(files, folders, problems)`` where ``files`` maps the stored
     name (forward slashes, no trailing separator) to its UNPACKED size and
@@ -364,7 +329,7 @@ def cross_check_entries(
 
 
 def cross_check(
-    runner: RarRunner,
+    runner: ArchiveRunner,
     archive_path: Path,
     spec: CreateSpec,
     svc_bytes: dict[str, bytes],
@@ -378,20 +343,18 @@ def cross_check(
     """
     t_start = time.monotonic()
     print(f"listing {archive_path.name} ...", flush=True)
-    # Encrypted archives: the data is password-protected but the HEADERS
-    # stay open, so plain `rar lt` would list them fine without a password;
-    # feeding the password anyway is harmless and required for
-    # encrypted-header archives (see rar_runner.list_entries).
-    password = (crypto.password_for_rar(spec.dek)
+    backend = backend_for(runner)
+    password = (crypto.password_for_archive(spec.dek)
                 if spec.dek is not None else None)
     try:
         t_list_start = time.monotonic()
-        entries = rar_runner.list_entries(runner, archive_path, password=password)
+        entries = backend.list_entries(runner, archive_path, password=password)
     except RuntimeError as exc:
-        return [f"archive listing failed: {exc}"]
+        return redact([f"archive listing failed: {exc}"], password)
     t_list = time.monotonic() - t_list_start
 
     files, folders, problems = split_entries(entries)
+    problems += backend.validate_encryption(entries, spec.dek is not None)
 
     fmap = spec.snapshot.file_map()
     expected_files: dict[str, int] = {}
@@ -420,25 +383,31 @@ def cross_check(
     total = time.monotonic() - t_start
     print(f"  listed + verified {len(entries)} entries in {fmt_duration(total)} "
           f"(listing {fmt_duration(t_list)})", flush=True)
-    return problems
+    return redact(problems, password)
 
 
 # ---------------------------------------------------------------------------
 # Archive creation
 # ---------------------------------------------------------------------------
 
-def create_archive(runner: RarRunner, spec: CreateSpec, *, progress: bool) -> CreateOutcome:
+def create_archive(runner: ArchiveRunner, spec: CreateSpec, *, progress: bool) -> CreateOutcome:
     """Create one archive of the epoch chain; raises on any failure.
 
-    See the module docstring for the flow. On any RAR failure, failed
+    See the module docstring for the flow. On any archiver failure, failed
     cross-check or KeyboardInterrupt the ``.tmp`` target is removed and the
-    original exception (RarError / VerificationError) propagates; the
+    original exception (ArchiveError / VerificationError) propagates; the
     caller writes the ``<ts>_<type>_failed.log``.
     """
     started_monotonic = time.monotonic()
     started_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
-    expected_name = f"{spec.name_ts}_{spec.archive_type}.rar"
+    backend = backend_for(runner)
+    fmt = backend.FORMAT
+    if spec.manifest.archive_format != fmt:
+        raise ValueError(f"manifest.archive_format does not match the selected backend ({fmt})")
+    if spec.config is not None and spec.config.archiver != fmt:
+        raise ValueError(f"config.archiver does not match the selected backend ({fmt})")
+    expected_name = f"{spec.name_ts}_{spec.archive_type}.{fmt}"
     if spec.manifest.filename != expected_name:
         raise ValueError(
             f"manifest.filename {spec.manifest.filename!r} does not match "
@@ -446,45 +415,36 @@ def create_archive(runner: RarRunner, spec: CreateSpec, *, progress: bool) -> Cr
     if spec.archive_type not in ("full", "diff"):
         raise ValueError(f"invalid archive_type {spec.archive_type!r}")
 
-    # Encryption invariant: a DEK is present iff the archive is encrypted.
-    # Encrypted == readable metadata stays open, user data gets the RAR
-    # password derived from the DEK, and the manifest carries the wrapped-key
-    # envelope (nothing is signed).
-    dek = spec.dek
-    encrypted = dek is not None
-    password: bytes | None = None
-    if encrypted:
-        if spec.config is None or not spec.config.recipient_public_pem:
-            raise ValueError(
-                "invalid CreateSpec: an encrypted archive requires the "
-                "config's recipient public key")
-        password = crypto.password_for_rar(dek)   # 64-char hex ASCII, once
-
-    os.makedirs(spec.epoch_dir, exist_ok=True)
-    # Absolute: RAR receives the target as a literal path while running with
+    os.makedirs(winapi_path(spec.epoch_dir), exist_ok=True)
+    # Absolute: the archiver receives a literal target while running with
     # cwd=staging/source — a relative target would resolve against those cwds.
     target = Path(os.path.abspath(spec.epoch_dir / expected_name))
-    tmp = Path(str(target) + ".tmp")  # RAR keeps this name as-is (no .rar appended)
+    tmp = Path(str(target) + ".tmp")
     notes: list[str] = []
-    step_results: list[RarResult] = []
+    step_results: list[ArchiveResult] = []
 
     fmap = spec.snapshot.file_map()
     content_bytes = sum(fmap[fn].sz for fn in spec.files_to_add if fn in fmap)
-    content_names = list(spec.files_to_add) + list(spec.empty_dirs_to_add)
-    print(f"archiving {len(content_names)} entries ({_fmt_bytes(content_bytes)}) "
+    content_names = list(spec.files_to_add)
+    if not backend.STAGE_EMPTY_DIRS:
+        content_names.extend(spec.empty_dirs_to_add)
+    entry_count = len(spec.files_to_add) + len(spec.empty_dirs_to_add)
+    print(f"archiving {entry_count} entries ({_fmt_bytes(content_bytes)}) "
           f"into {target.name} ...", flush=True)
 
     problem = space_problem(
-        free=shutil.disk_usage(spec.epoch_dir).free, needed=content_bytes)
+        free=shutil.disk_usage(winapi_path(spec.epoch_dir)).free, needed=content_bytes)
     if problem:
         # Advisory only: compression may still fit, and a real out-of-space
-        # surfaces as a rar write error -> failed run (policy handles it).
+        # surfaces as a write error -> failed run (policy handles it).
         print(f"warning: {problem}", file=sys.stderr, flush=True)
 
     # Hardening (stage 1.4): never silently overwrite an existing target.
     if os.path.lexists(winapi_path(target)):
         raise EpochError(f"target archive already exists: {target}")
 
+    # Never update a partial archive left by a previous interrupted run.
+    Path(winapi_path(tmp)).unlink(missing_ok=True)
     staging = Path(tempfile.mkdtemp(prefix="backuper_svc_"))
     try:
         # --- stage the service members ------------------------------------
@@ -493,12 +453,17 @@ def create_archive(runner: RarRunner, spec: CreateSpec, *, progress: bool) -> Cr
         t_stage = time.monotonic()
         # Serialize the manifest exactly once: the envelope fields are set
         # first, then the bytes are staged as-is (no re-serialization).
-        if encrypted:
+        password: bytes | None = None
+        if spec.dek is not None:
+            if spec.config is None or not spec.config.recipient_public_pem:
+                raise ValueError(
+                    "invalid CreateSpec: an encrypted archive requires the "
+                    "config's recipient public key")
+            password = crypto.password_for_archive(spec.dek)
             # Readable envelope in the OPEN manifest; the DEK itself only
             # travels wrapped (never the bare password, never the bytes).
             spec.manifest.encryption = ENCRYPTION_DATA
-            wrapped = crypto.wrap_key(
-                spec.config.recipient_public_pem.encode("ascii"), dek)
+            wrapped = crypto.wrap_key(spec.config.recipient_public_pem.encode("ascii"), spec.dek)
             spec.manifest.wrapped_keys = [wrapped.to_json()]
         manifest_json = json_bytes(spec.manifest.to_json())
         svc_bytes: dict[str, bytes] = {
@@ -514,46 +479,46 @@ def create_archive(runner: RarRunner, spec: CreateSpec, *, progress: bool) -> Cr
             svc_bytes[".backup/delete_files.txt"] = _delete_list_bytes(spec.delete_files)
             svc_bytes[".backup/delete_dirs.txt"] = _delete_list_bytes(spec.delete_dirs)
         # SERVICE_MEMBERS_* stay untouched (other code imports them).
-        backup_dir = staging / ".backup"
-        backup_dir.mkdir()
+        os.mkdir(winapi_path(staging / ".backup"))
         for member, data in svc_bytes.items():
-            (staging / member).write_bytes(data)
+            Path(winapi_path(staging / member)).write_bytes(data)
+        if backend.STAGE_EMPTY_DIRS:
+            # A logically empty source directory may contain excluded files.
+            # Recursive backends must only see a fresh, empty copy of it.
+            for name in spec.empty_dirs_to_add:
+                relative = Path(name)
+                if relative.anchor or ".." in relative.parts or not relative.parts:
+                    raise ValueError(f"invalid empty directory path: {name!r}")
+                os.makedirs(winapi_path(staging / relative), exist_ok=True)
+            members.extend(spec.empty_dirs_to_add)
         staged_elapsed = time.monotonic() - t_stage
         print(f"  staged {len(svc_bytes)} service members "
               f"({_fmt_bytes(sum(len(b) for b in svc_bytes.values()))}) "
               f"in {fmt_duration(staged_elapsed)}", flush=True)
 
-        # --- pre-existing tmp: defensive cleanup ---------------------------
-        try:
-            if tmp.exists():
-                tmp.unlink()
-        except OSError:
-            pass
-
         reporter = None
-        if progress:
+        if progress and content_names:
             file_sizes = [fmap[fn].sz if fn in fmap else 0 for fn in spec.files_to_add]
-            cum_bytes = list(itertools.accumulate(
-                file_sizes + [0] * len(spec.empty_dirs_to_add), initial=0))
+            file_sizes.extend([0] * (len(content_names) - len(file_sizes)))
+            cum_bytes = list(itertools.accumulate(file_sizes, initial=0))
+            counter = backend.entry_counter(testing=False)
             reporter = ArchiveProgress(len(content_names), cum_bytes=cum_bytes,
-                                       total_bytes=cum_bytes[-1])
+                                       total_bytes=cum_bytes[-1], label=fmt,
+                                       counter=counter)
         try:
-            # --- step 1: service members (final=True when nothing else follows,
-            # so a deletes-only diff still gets its -qo+ quick-open and -rr5
-            # recovery record — task.md: "при создании full/diff всегда -rr5").
-            # NEVER password-protected: the metadata must stay readable.
-            res1 = rar_runner.create_step(
+            # Step 1 is always readable, and final if no source entries follow.
+            res1 = backend.create_step(
                 runner, tmp, staging, members,
                 final=not content_names, compression=spec.compression)
             step_results.append(res1)
             if not res1.ok:
-                raise _rar_failure("service step", tmp, res1, password=password)
+                raise _archive_failure(fmt, "service step", tmp, res1, password=password)
 
-            # --- step 2: user files + empty dirs, finishing the archive
+            # --- step 2: source entries, finishing the archive
             if content_names:
                 t_content = time.monotonic()
                 try:
-                    res2 = rar_runner.create_step(
+                    res2 = backend.create_step(
                         runner, tmp, spec.source, content_names,
                         final=True, compression=spec.compression,
                         progress_callback=reporter, password=password)
@@ -563,7 +528,7 @@ def create_archive(runner: RarRunner, spec: CreateSpec, *, progress: bool) -> Cr
                 content_elapsed = time.monotonic() - t_content
                 step_results.append(res2)
                 if not res2.ok:
-                    raise _rar_failure("content step", tmp, res2, password=password)
+                    raise _archive_failure(fmt, "content step", tmp, res2, password=password)
                 rate = ""
                 if content_elapsed > 0:
                     rate = f" ({_fmt_bytes(int(content_bytes / content_elapsed))}/s)"
@@ -580,14 +545,13 @@ def create_archive(runner: RarRunner, spec: CreateSpec, *, progress: bool) -> Cr
 
             if os.path.lexists(winapi_path(target)):
                 raise EpochError(f"target archive already exists: {target}")
-            os.replace(tmp, target)
+            os.replace(winapi_path(tmp), winapi_path(target))
         except BaseException:
             # failure or interrupt: never leave a half-written archive behind
             try:
-                if tmp.exists():
-                    tmp.unlink()
-            except OSError:
-                pass
+                Path(winapi_path(tmp)).unlink(missing_ok=True)
+            except OSError as exc:
+                print(f"warning: could not remove incomplete archive {tmp}: {exc}", file=sys.stderr)
             raise
     finally:
         shutil.rmtree(winapi_path(staging), ignore_errors=True)
@@ -648,7 +612,7 @@ def _write_success_log(
     *,
     target: Path,
     spec: CreateSpec,
-    step_results: list[RarResult],
+    step_results: list[ArchiveResult],
     content_skipped: bool,
     started_utc: str,
     finished_utc: str,
@@ -660,7 +624,7 @@ def _write_success_log(
     """Write ``<archive>.log`` next to the archive (best effort).
 
     ``password`` (the archive DEK password when the create was encrypted)
-    is redacted from every echoed RAR command line before it lands in the
+    is redacted from every echoed command line before it lands in the
     log, so the secret can never appear there even if the args change.
     """
     from backuper import __version__  # noqa: PLC0415 — avoid import cycles at module load
@@ -671,7 +635,7 @@ def _write_success_log(
         "backuper archive creation log",
         "=============================",
         f"backuper version : {__version__}",
-        f"rar version      : {manifest.rar_version}",
+        f"{manifest.archive_format + ' version':<17}: {manifest.archiver_version}",
         f"started (UTC)    : {started_utc}",
         f"finished (UTC)   : {finished_utc}",
         f"duration         : {duration_s:.2f} s",
@@ -697,13 +661,13 @@ def _write_success_log(
         f"sha256           : {digest if digest is not None else '(not computed)'}",
     ]
     lines.append("")
-    lines.append("rar commands:")
+    lines.append(f"{manifest.archive_format} commands:")
     if not step_results:
         lines.append("  (none recorded)")
     for res in step_results:
-        lines.append("  " + " ".join(rar_runner.redact(res.cmd, password)))
+        lines.append("  " + " ".join(res.cmd))
     if content_skipped:
-        lines.append("  (content step skipped: deletes-only diff)")
+        lines.append("  (content step skipped: no source entries)")
     lines.append("")
     lines.append("scan warnings:")
     if spec.warnings:
@@ -721,7 +685,7 @@ def _write_success_log(
 
     log_path = Path(str(target) + ".log")
     try:
-        with open(log_path, "w", encoding="utf-8", newline="") as fh:
-            fh.write("\n".join(lines) + "\n")
+        with open(winapi_path(log_path), "w", encoding="utf-8", newline="") as fh:
+            fh.write("\n".join(redact(lines, password)) + "\n")
     except OSError as exc:
         print(f"warning: could not write log {log_path.name}: {exc}", file=sys.stderr)

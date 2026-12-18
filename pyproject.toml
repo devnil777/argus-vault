@@ -7,7 +7,7 @@ name = "backuper"
 # Version is sourced dynamically from backuper/__init__.py (__version__).
 # In CI the release workflow bumps it via scripts/bump_version.py.
 dynamic = ["version"]
-description = "RAR-based backup tool with self-describing full/diff epoch chains (Windows)."
+description = "Windows backup tool with self-describing full/diff chains in 7z or RAR format."
 requires-python = ">=3.11"
 dependencies = [
     "pyyaml>=6",

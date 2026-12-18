@@ -182,6 +182,7 @@ def build_action(
     *,
     exe: str | None = None,
     rar: str | None = None,
+    seven_zip: str | None = None,
     allow_shared_files: bool | None = None,
 ) -> tuple[str, str, str]:
     """Build the scheduled command line, returning (command, arguments, workdir)."""
@@ -194,8 +195,9 @@ def build_action(
     program, prefix = detect_backuper_command(exe)
 
     pieces = [f'"{program}"', *prefix, kind, f'"{job_abs}"']
-    if rar is not None:
-        pieces.extend(["--rar", f'"{rar}"'])
+    for flag, path in (("--rar", rar), ("--7z", seven_zip)):
+        if path is not None:
+            pieces.extend([flag, f'"{os.path.abspath(path)}"'])
     if allow_shared_files is not None:
         pieces.append(
             "--allow-shared-files" if allow_shared_files else "--no-allow-shared-files")
@@ -401,6 +403,7 @@ def create_task(
     *,
     exe: str | None = None,
     rar: str | None = None,
+    seven_zip: str | None = None,
     allow_shared_files: bool | None = None,
     force: bool = False,
     start_when_available: bool = True,
@@ -419,6 +422,8 @@ def create_task(
         raise ValueError(f"unknown kind {kind!r}; expected one of {', '.join(KINDS)}")
     if rar is not None and not Path(rar).is_file():
         raise PreflightError(f"Rar.exe not found: {rar}")
+    if seven_zip is not None and not Path(seven_zip).is_file():
+        raise PreflightError(f"7z.exe not found: {seven_zip}")
 
     name = task_name(job_dir, kind)
     if not force and task_exists(name, runner=runner):
@@ -426,7 +431,7 @@ def create_task(
             f"task {name!r} already exists; pass --force to replace it")
 
     command, arguments, working_directory = build_action(
-        job_dir, kind, exe=exe, rar=rar, allow_shared_files=allow_shared_files)
+        job_dir, kind, exe=exe, rar=rar, seven_zip=seven_zip, allow_shared_files=allow_shared_files)
     xml = build_task_xml(
         schedule,
         command,

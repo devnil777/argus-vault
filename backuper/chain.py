@@ -6,10 +6,10 @@ This module owns everything around the on-disk "chain" layout of a job::
       config.yaml
       .lock
       <YYYY-MM-DD>/                  # epoch dir, name = date of the full run
-        2026-11-02_030000_full.rar
-        2026-11-02_030000_full.rar.sha256
-        2026-11-02_030000_full.rar.log
-        2026-11-02_050000_diff.rar ...
+        2026-11-02_030000_full.<format>
+        2026-11-02_030000_full.<format>.sha256
+        2026-11-02_030000_full.<format>.log
+        2026-11-02_050000_diff.<format> ...
 
 Responsibilities:
 
@@ -41,10 +41,17 @@ from __future__ import annotations
 import json
 import os
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from backuper import rar_runner
+from backuper.archive_backend import (
+    FORMATS,
+    ArchiveRunner,
+    backend_for_format,
+    format_of,
+    read_service_member,
+)
 from backuper.config import (
     CONFIG_NAME,
     Config,
@@ -65,7 +72,6 @@ try:
     from backuper import crypto as _crypto
 except ImportError:  # pragma: no cover - exercised without the layer
     _crypto = None
-from backuper.rar_runner import read_service_member
 
 # Strict ASCII full match: an epoch directory is named exactly YYYY-MM-DD.
 # fullmatch (not match + $) so a trailing newline cannot sneak through.
@@ -84,6 +90,7 @@ _ASPECT_NAMES: tuple[str, ...] = (
     "exclude_dirs",
     "lock_check_extensions",
     "compression",
+    "archiver",
     "recipient_public_key",
 )
 
@@ -150,35 +157,34 @@ def resolve_epoch(job_dir: Path, name: str | None) -> Path:
 # ---------------------------------------------------------------------------
 
 def is_repair_artifact(name: str) -> bool:
-    """True if ``name`` is a RAR repair leftover (``fixed.*``/``rebuilt.*``).
-
-    Such files are never part of the chain: they are produced by an
-    interrupted ``rar r`` and must not become the tip or block a new full.
-    """
-    return name.startswith("fixed.") or name.startswith("rebuilt.")
+    """True if the archive backend recognizes a repair leftover."""
+    fmt = Path(name).suffix[1:].lower()
+    return fmt in FORMATS and backend_for_format(fmt).is_repair_artifact(name)
 
 
 def epoch_archives(epoch_dir: Path) -> list[Path]:
-    """Return the ``*.rar`` archives in the epoch, sorted by filename.
-
-    Only plain ``.rar`` files: ``.rar.tmp``, ``.rar.sha256`` and
-    ``.rar.log`` siblings do not match the ``*.rar`` glob. Repair leftovers
-    (``fixed.*``/``rebuilt.*``) are excluded so they can never become the
-    tip or block a new full/diff.
-    """
+    """List a single format's archives by filename, excluding sidecars and repair leftovers."""
     epoch_dir = Path(epoch_dir)
-    rars = [p for p in epoch_dir.glob("*.rar")
-            if p.is_file() and not is_repair_artifact(p.name)]
-    return sorted(rars, key=lambda p: p.name)
+    archives = []
+    formats = set()
+    for path in epoch_dir.glob("*"):
+        fmt = path.suffix[1:].lower()
+        if fmt not in FORMATS or not path.is_file() or is_repair_artifact(path.name):
+            continue
+        archives.append(path)
+        formats.add(fmt)
+    if len(formats) > 1:
+        raise EpochError(f"epoch {epoch_dir.name} has mixed archive formats: {', '.join(sorted(formats))}")
+    return sorted(archives, key=lambda p: p.name)
 
 
 def is_full_name(name: str) -> bool:
-    """True if ``name`` is an epoch full archive name (``*_full.rar``)."""
-    return name.endswith("_full.rar")
+    """True if ``name`` is an epoch full archive name."""
+    return any(name.lower().endswith(f"_full.{fmt}") for fmt in FORMATS)
 
 
 def epoch_full(epoch_dir: Path) -> Path:
-    """Return the epoch's single ``*_full.rar`` archive.
+    """Return the epoch's single full archive.
 
     Strict: a full-less epoch is an :class:`EpochError` (use
     :func:`epoch_full_or_none` where a missing full is tolerated).
@@ -190,7 +196,7 @@ def epoch_full(epoch_dir: Path) -> Path:
 
 
 def epoch_full_or_none(epoch_dir: Path) -> Path | None:
-    """Return the epoch's single ``*_full.rar`` archive, or None when absent.
+    """Return the epoch's single full archive, or None when absent.
 
     A full-less epoch returns None (the diff chain may continue from a diff
     archive: restoring the epoch then requires its full archive). Multiple
@@ -204,7 +210,7 @@ def epoch_full_or_none(epoch_dir: Path) -> Path | None:
 
 
 def tip_archive(epoch_dir: Path) -> Path:
-    """Return the epoch's newest archive (last ``*.rar`` by filename)."""
+    """Return the epoch's newest archive (last by filename)."""
     archives = epoch_archives(epoch_dir)
     if not archives:
         raise EpochError(f"epoch {epoch_dir.name} contains no archives")
@@ -212,7 +218,7 @@ def tip_archive(epoch_dir: Path) -> Path:
 
 
 def archive_base_names(epoch_dir: Path) -> set[str]:
-    """Basenames (with extension) of all ``.rar`` archives in the epoch.
+    """Basenames (with extension) of all archives in the epoch.
 
     Used for previous-archive reference checks: a manifest's
     ``previous_filename`` must name one of these.
@@ -233,7 +239,7 @@ def _reason(exc: BaseException) -> str:
 
 
 def load_manifest(
-    runner: rar_runner.RarRunner,
+    runner: ArchiveRunner,
     archive: Path,
 ) -> Manifest:
     """Read and parse ``.backup/manifest.json`` from the archive.
@@ -247,13 +253,16 @@ def load_manifest(
     try:
         raw = read_service_member(runner, archive, _MANIFEST_MEMBER)
         data = json.loads(raw)
-        return Manifest.from_json(data)
+        manifest = Manifest.from_json(data)
+        if manifest.archive_format != format_of(archive):
+            raise ValueError(f"archive_format {manifest.archive_format!r} does not match {archive.name}")
+        return manifest
     except Exception as exc:  # noqa: BLE001 — any read/parse failure is an EpochError
         raise EpochError(
             f"manifest of {archive.name} is unreadable: {_reason(exc)}") from exc
 
 
-def load_snapshot(runner: rar_runner.RarRunner, archive: Path) -> Snapshot:
+def load_snapshot(runner: ArchiveRunner, archive: Path) -> Snapshot:
     """Read and parse ``.backup/files.json`` from the archive."""
     try:
         raw = read_service_member(runner, archive, _SNAPSHOT_MEMBER)
@@ -264,7 +273,7 @@ def load_snapshot(runner: rar_runner.RarRunner, archive: Path) -> Snapshot:
             f"snapshot of {archive.name} is unreadable: {_reason(exc)}") from exc
 
 
-def load_embedded_config(runner: rar_runner.RarRunner, archive: Path) -> bytes:
+def load_embedded_config(runner: ArchiveRunner, archive: Path) -> bytes:
     """Read the raw bytes of ``.backup/config.yaml`` from the archive."""
     try:
         return read_service_member(runner, archive, _CONFIG_MEMBER)
@@ -289,7 +298,7 @@ class BaseInfo:
 
 
 def check_base_archive(
-    runner: rar_runner.RarRunner,
+    runner: ArchiveRunner,
     archive: Path,
 ) -> BaseInfo:
     """Validate that ``archive`` is a usable base for a diff run.
@@ -301,7 +310,7 @@ def check_base_archive(
     3. its files.json parses,
     4. its embedded config is readable,
     5. the manifest's ``previous_filename`` (when not None) names an
-       existing ``.rar`` in the same directory (chain sanity for the
+       existing archive in the same directory (chain sanity for the
        base itself).
 
     A missing previous FULL archive is tolerated instead of failing: the
@@ -345,12 +354,13 @@ _EmbeddedKey = tuple[
     tuple[str, ...] | None,           # exclude_dirs
     tuple[str, ...] | None,           # lock_check_extensions
     int | None,                       # compression
+    str | None,                       # archiver
     str | None,                       # recipient key id
 ]
 
 
 def _string_list_key(data: dict, key: str,
-                     normalize: callable[[str], str]) -> tuple[str, ...] | None:
+                     normalize: Callable[[str], str]) -> tuple[str, ...] | None:
     """Normalize one optional string-list config key like load_config does.
 
     Missing/null -> ``()``; present but not a list of strings -> ``None``
@@ -395,7 +405,7 @@ def _embedded_semantic_key(data: object) -> _EmbeddedKey:
     simply not read (signing is gone), so it never affects the comparison.
     """
     if not isinstance(data, dict):
-        return (None, None, None, None, None, None)
+        return (None, None, None, None, None, None, None)
 
     raw_source = data.get("source")
     if isinstance(raw_source, str) and raw_source.strip():
@@ -413,9 +423,12 @@ def _embedded_semantic_key(data: object) -> _EmbeddedKey:
     else:
         compression_key = raw_compression
 
+    archiver = data.get("archiver", "rar")
+    if archiver not in FORMATS:
+        archiver = None
     recipient_id = _embedded_key_id(data.get("recipient_public_key"))
 
-    return (source_key, exts, dirs, locks, compression_key, recipient_id)
+    return (source_key, exts, dirs, locks, compression_key, archiver, recipient_id)
 
 
 def config_mismatch_warning(job_cfg: Config, embedded_bytes: bytes) -> str | None:

@@ -513,6 +513,15 @@ def test_create_task_missing_rar(tmp_path):
                              rar=str(tmp_path / "nope.exe"), runner=runner)
 
 
+def test_create_task_missing_seven_zip(tmp_path):
+    job, _ = _make_job(tmp_path)
+    runner = FakeRunner()
+    with pytest.raises(PreflightError, match="7z.exe not found"):
+        scheduler.create_task(job, "diff", scheduler.ScheduleSpec(daily="03:00"),
+                              seven_zip=str(tmp_path / "missing.exe"), runner=runner)
+    assert not runner.calls
+
+
 def test_create_task_duplicate_without_force(tmp_path):
     job, src = _make_job(tmp_path)
     runner = FakeRunner([FakeProc(0)])  # task_exists -> present
@@ -665,6 +674,31 @@ def test_cli_schedule_add_success(job, capsys, monkeypatch):
     assert conftest.run_cli(["schedule", "add", str(job.dir), "diff", "--daily", "03:00"]) == 0
     out = capsys.readouterr().out
     assert "created task backuper-job-diff-123" in out
+
+
+@pytest.mark.parametrize("kind", ["full", "diff"])
+def test_cli_schedule_stores_absolute_archiver_paths(tmp_path, monkeypatch, kind):
+    job, _ = _make_job(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    tools = Path("Archive Tools")
+    tools.mkdir()
+    rar, seven_zip = tools / "Rar.exe", tools / "7z.exe"
+    rar.touch()
+    seven_zip.touch()
+    actions = []
+
+    def capture(args, runner=None):
+        root = ET.parse(args[args.index("/XML") + 1])
+        actions.append(root.findtext(f"{_NS}Actions/{_NS}Exec/{_NS}Arguments"))
+        return FakeProc()
+
+    monkeypatch.setattr(scheduler, "_run", capture)
+    assert conftest.run_cli(["schedule", "add", job, kind, "--daily", "03:00",
+                             "--force", "--rar", rar, "--7z", seven_zip]) == 0
+    action, = actions
+    assert f'--rar "{tmp_path / rar}"' in action
+    assert f'--7z "{tmp_path / seven_zip}"' in action
+    assert "--archiver" not in action
 
 
 def test_cli_schedule_add_config_error(job, capsys, monkeypatch):

@@ -4,8 +4,7 @@ Order of checks per archive (:func:`verify_archive`):
 
 1. the archive file exists,
 2. the ``.sha256`` sidecar (missing -> note; mismatch -> deferred decision),
-3. ``rar t`` integrity test (0 ok / 3 damaged -> optional repair flow /
-   other nonzero -> problem),
+3. backend integrity test (optional repair for recoverable damage),
 4. structural: manifest + files.json parse, every service member is
    readable, and the archive listing matches the expectations (reusing
    :func:`backuper.archiver.cross_check_entries`),
@@ -13,10 +12,9 @@ Order of checks per archive (:func:`verify_archive`):
    verification.
 
 For ENCRYPTED archives (``manifest.encryption == ENCRYPTION_DATA``) one
-gate runs before any slow or RAR-level step (no partial results): the DEK
-is unwrapped with the recipient private key to derive the RAR password --
-which is carried only through the bare ``-p`` + stdin forms of ``rar
-t``/``rar r``. All ``.backup/`` service-member reads stay passwordless
+gate runs before any slow step (no partial results): the DEK
+is unwrapped with the recipient private key to derive the archive password.
+All ``.backup/`` service-member reads stay passwordless
 (they are stored unencrypted).
 
 Manifests are not signed. Archives created by older versions still carry a
@@ -48,7 +46,15 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
-from backuper import chain, crypto, diffing, rar_runner
+from backuper import chain, crypto, diffing
+from backuper.archive_backend import (
+    ArchiveResult,
+    ArchiveRunner,
+    backend_for,
+    read_service_member,
+    redact,
+    winapi_path,
+)
 from backuper.archiver import (
     SERVICE_MEMBERS_DIFF,
     SERVICE_MEMBERS_FULL,
@@ -66,12 +72,11 @@ from backuper.models import (
     Snapshot,
 )
 from backuper.progress import PercentProgress, fmt_duration
-from backuper.rar_runner import RarRunner, read_service_member, winapi_path
 from backuper.scanner import leaves
 
 # Mode disclaimers printed as report notes (exact text is user-facing).
 _SHA256_ONLY_NOTE = "check: sha256 only (archive content and manifest were not verified)"
-_CHAIN_ONLY_NOTE = "check: linkage-only (sha256 and rar t were not verified)"
+_CHAIN_ONLY_NOTE = "check: linkage-only (sha256 and {test_label} were not verified)"
 
 
 @dataclass
@@ -137,7 +142,7 @@ def resolve_archive_password(
     recipient_private_pem: bytes,
     recipient_key_id: str | None = None,
 ) -> bytes:
-    """Unwrap the manifest's DEK and derive the RAR password (64-char hex).
+    """Unwrap the manifest's DEK and derive the archive password (64-char hex).
 
     Prefers the wrapped key whose ``recipient_key_id`` equals
     ``recipient_key_id`` (the job config's id); falls back to the first
@@ -165,7 +170,7 @@ def resolve_archive_password(
         raise ArchiveUnlockError(f"wrapped key data is invalid: {exc}") from exc
     try:
         dek = crypto.unwrap_key(recipient_private_pem, wrapped)
-        return crypto.password_for_rar(dek)
+        return crypto.password_for_archive(dek)
     except crypto.CryptoError as exc:
         raise ArchiveUnlockError(
             f"cannot unwrap the archive password with the provided recipient private key: {exc}"
@@ -186,17 +191,27 @@ def _tail(text: str, lines: int = 10) -> str:
 def _wrap_raw_sink(
     raw_sink: Callable[[str, object], None] | None,
     title: str,
-) -> Callable[[object], None] | None:
-    """Adapt the verify-layer ``(title, result)`` sink to rar_runner's shape."""
+    password: bytes | None = None,
+) -> Callable[[ArchiveResult], None] | None:
+    """Adapt the verify-layer ``(title, result)`` sink to the backend's shape."""
     if raw_sink is None:
         return None
-    return lambda result: raw_sink(title, result)
+
+    def forward(result: ArchiveResult) -> None:
+        # Never forward a command or diagnostic that echoed the password.
+        if password:
+            secret = password.decode("ascii")
+            if any(secret in s for s in (*result.cmd, result.stdout(), result.stderr())):
+                return
+        raw_sink(title, result)
+
+    return forward
 
 
 def _verify_sha256_only(report: VerifyReport, *, accept_new_hash: bool) -> None:
     """Hash-only sidecar verification (``--check sha256``).
 
-    Never touches the manifest, the listing or RAR itself. A read error is
+    Never touches the manifest, the listing or the archiver. A read error is
     reported as a problem instead of escaping (the archive can still be a
     valid backup, but its hash cannot be checked).
     """
@@ -246,7 +261,7 @@ def _verify_sha256_only(report: VerifyReport, *, accept_new_hash: bool) -> None:
 
 
 def verify_archive(
-    runner: RarRunner,
+    runner: ArchiveRunner | None,
     archive: Path,
     *,
     fix: bool,
@@ -272,7 +287,7 @@ def verify_archive(
     operator's ``recipient_private.pem`` (absence fails: no key, no
     password); ``recipient_key_id`` -- the job config's recipient key id,
     preferred when picking the manifest entry to unwrap. A failed unlock
-    fails the whole archive BEFORE the sha256/listing/``rar t`` steps --
+    fails the whole archive BEFORE the sha256/listing/integrity steps --
     no partial results.
     """
     report = VerifyReport(archive=Path(archive), ok=True)
@@ -289,7 +304,7 @@ def verify_archive(
         report.ok = False
         return report
 
-    # 1b. hash-only: no manifest, no listing, no RAR -----------------------
+    # 1b. hash-only: no manifest, no listing, no archiver ------------------
     if check == "sha256":
         report.notes.append(_SHA256_ONLY_NOTE)
         _verify_sha256_only(report, accept_new_hash=accept_new_hash)
@@ -298,7 +313,17 @@ def verify_archive(
             report.content_status = "HASH ONLY"
         return report
 
-    # 2. metadata (fast; also feeds the rar t indicator) ----------------------
+    if runner is None:
+        report.problems.append("archive check requires an archiver")
+        report.ok = False
+        return report
+    backend = backend_for(runner)
+    if fix and not backend.SUPPORTS_REPAIR:
+        report.problems.append(f"--fix is not supported for {backend.FORMAT} archives")
+        report.ok = False
+        return report
+
+    # 2. metadata ------------------------------------------------------------
     print(f"reading archive metadata ({report.archive.name}) ...", flush=True)
     try:
         manifest = chain.load_manifest(runner, report.archive)
@@ -314,17 +339,17 @@ def verify_archive(
 
     # 2a. linkage-only: metadata is all this mode checks ----------------------
     if check == "chain":
-        report.notes.append(_CHAIN_ONLY_NOTE)
+        report.notes.append(_CHAIN_ONLY_NOTE.format(test_label=backend.TEST_LABEL))
         report.ok = not report.problems
         return report
 
     # 2b. encrypted-manifest gate: the DEK password BEFORE any slow
-    #     RAR-level step; a failure here fails the whole archive (no
+    #     verification step; a failure here fails the whole archive (no
     #     partial results). Service members stay OPEN: the reads below
     #     never carry a password.
-    rar_password: bytes | None = None
+    password: bytes | None = None
     if manifest.encryption == ENCRYPTION_DATA:
-        rar_password, unlock_problem = _unlock_encrypted_manifest(
+        password, unlock_problem = _unlock_encrypted_manifest(
             runner,
             report.archive,
             manifest,
@@ -336,7 +361,7 @@ def verify_archive(
             report.ok = False
             return report
 
-    # 3. sidecar (skipped by --check rar: hashes are not checked) ------------
+    # 3. sidecar (skipped by --check archive) --------------------------------
     sidecar_missing = False
     sha_mismatch = False
     actual_digest: str | None = None
@@ -360,7 +385,7 @@ def verify_archive(
             report.sha256_status = "FAILED" if sha_mismatch else "OK"
             actual_digest = actual
 
-    # 4. listing (once; feeds both the rar t indicator and the check) --------
+    # 4. listing (once; feeds both the progress indicator and the check) -----
     entries = _list_archive(runner, report.archive, raw_sink=raw_sink)
     if entries is None:
         report.files_status = "FAILED"
@@ -369,32 +394,44 @@ def verify_archive(
         return report
 
     skip_structure = False
-    # 5. rar t --------------------------------------------------------------
+    # 5. integrity test ------------------------------------------------------
+    test_result: ArchiveResult | None = None
+    test_sink = _wrap_raw_sink(raw_sink, f"{backend.TEST_LABEL} {report.archive.name}", password)
+
+    def capture_test(result: ArchiveResult) -> None:
+        nonlocal test_result
+        test_result = result
+        if test_sink is not None:
+            test_sink(result)
+
     total_files, cum_bytes, total_bytes = _test_totals(entries)
     print(f"testing {report.archive.name} ...", flush=True)
-    tester = PercentProgress("rar t", total_files, cum_bytes=cum_bytes, total_bytes=total_bytes)
+    tester = PercentProgress(backend.TEST_LABEL, total_files, cum_bytes=cum_bytes,
+                             total_bytes=total_bytes,
+                             counter=backend.entry_counter(testing=True))
     try:
-        t_exit = rar_runner.test_archive(
+        t_exit = backend.test_archive(
             runner,
             report.archive,
             progress_callback=tester,
-            password=rar_password,
-            raw_sink=_wrap_raw_sink(raw_sink, f"rar t {report.archive.name}"),
+            password=password,
+            raw_sink=capture_test,
         )
     finally:
         tester.finish()
     report.rar_status = "OK" if t_exit == 0 else "FAILED"
-    if t_exit == 3:
+    if backend.SUPPORTS_REPAIR and t_exit == backend.DAMAGE_EXIT:
         if not fix:
             report.problems.append(
-                "archive is damaged (rar t exit 3) — recovery record may allow repair, rerun with --fix"
+                f"archive is damaged ({backend.TEST_LABEL} exit {t_exit}) — "
+                "recovery record may allow repair, rerun with --fix"
             )
             report.ok = False
             return report
         ok, repaired, notes, problems = repair_flow(
             runner,
             report.archive,
-            password=rar_password,
+            password=password,
             recipient_private_pem=recipient_private_pem,
             recipient_key_id=recipient_key_id,
             expected_files=expected_files,
@@ -476,19 +513,16 @@ def verify_archive(
             report.ok = False
             return report
     elif t_exit != 0:
-        output = ""
-        try:
-            res = runner.run(["t", str(report.archive)])
-            output = _tail(res.stdout() + "\n" + res.stderr())
-        except Exception as exc:  # noqa: BLE001 — reporting only
-            output = f"(could not re-run rar t for details: {exc})"
-        report.problems.append(f"rar t exited {t_exit}: {output}")
+        output = "(no output)"
+        if test_result is not None:
+            output = _tail(test_result.stdout() + "\n" + test_result.stderr())
+        report.problems.append(f"{backend.TEST_LABEL} exited {t_exit}: {redact([output], password)[0]}")
         report.ok = False
         return report
     elif sha_mismatch:
         report.problems.append("sha256 mismatch: archive content differs from its sidecar")
         report.ok = False
-        # the archive passed rar t, so also show the structural result
+        # the archive passed the integrity test, so also show the structural result
 
     # 6. structure ----------------------------------------------------------
     if not skip_structure:
@@ -550,7 +584,7 @@ def verify_archive(
 
 
 def _unlock_encrypted_manifest(
-    runner: RarRunner,
+    runner: ArchiveRunner,
     archive: Path,
     manifest: Manifest,
     *,
@@ -560,7 +594,7 @@ def _unlock_encrypted_manifest(
     """DEK gate for one encrypted archive's manifest.
 
     Returns ``(password, problem)``: on success problem is None and
-    password is the derived RAR password; on any failure password is None
+    password is the derived archive password; on any failure password is None
     and problem is the (already provenance-of-failure descriptive) report
     text. Missing key placeholders name exactly which piece of access is
     missing. Raises nothing.
@@ -583,21 +617,22 @@ def _unlock_encrypted_manifest(
 
 
 def _list_archive(
-    runner: RarRunner,
+    runner: ArchiveRunner,
     archive: Path,
     *,
     raw_sink: Callable[[str, object], None] | None = None,
 ) -> list[dict] | None:
     """List ``archive`` once with timing prints; None + logged problem on failure.
 
-    The entry dicts are shared by the ``rar t`` indicator (totals) and the
+    The entry dicts are shared by the progress indicator (totals) and the
     structural cross-check, so the (slow on huge archives) listing runs once.
     """
     print(f"listing {archive.name} ...", flush=True)
     t_list = time.monotonic()
     try:
-        entries = rar_runner.list_entries(
-            runner, archive, raw_sink=_wrap_raw_sink(raw_sink, f"rar lt {archive.name}")
+        backend = backend_for(runner)
+        entries = backend.list_entries(
+            runner, archive, raw_sink=_wrap_raw_sink(raw_sink, f"{backend.LIST_LABEL} {archive.name}")
         )
     except RuntimeError as exc:
         print(f"  listing failed: {exc}", flush=True)
@@ -607,7 +642,7 @@ def _list_archive(
 
 
 def _test_totals(entries: list[dict]) -> tuple[int, list[int] | None, int]:
-    """Totals for the ``rar t`` indicator from a parsed listing.
+    """Totals for the integrity test indicator from a parsed listing.
 
     Returns ``(entry count, cumulative unpacked sizes in listing order,
     total bytes)``; ``(0, None, 0)`` when nothing is known, in which case
@@ -630,7 +665,7 @@ def _test_totals(entries: list[dict]) -> tuple[int, list[int] | None, int]:
 
 
 def _structural_check(
-    runner: RarRunner,
+    runner: ArchiveRunner,
     archive: Path,
     manifest: Manifest,
     snapshot: Snapshot,
@@ -646,6 +681,11 @@ def _structural_check(
     ``entries`` is the shared listing (see :func:`_list_archive`); no second
     listing happens here.
     """
+    backend = backend_for(runner)
+    if backend.FORMAT == "7z":
+        encryption_errors = backend.validate_encryption(entries, manifest.encryption == ENCRYPTION_DATA)
+        if encryption_errors:
+            return encryption_errors
     members = SERVICE_MEMBERS_FULL if manifest.archive_type == "full" else SERVICE_MEMBERS_DIFF
     svc_bytes: dict[str, bytes] = {}
     problems: list[str] = []
@@ -703,29 +743,8 @@ def _structural_check(
 # ---------------------------------------------------------------------------
 
 
-def _repair_leftovers(archive: Path, keep: Path | None = None) -> None:
-    """Delete RAR repair artifacts we did not accept.
-
-    ``rar r`` writes ``fixed.<name>`` (recovery-record path) or, when the
-    damage is beyond the record, ``rebuilt.<name>`` (salvage by
-    reconstruction). Both land next to the archive and both match the
-    epoch's ``*.rar`` glob -- a leftover would corrupt the archive listing
-    and even become the tip (``rebuilt...`` sorts after ``2026-...``), so
-    they are removed eagerly on every repair path.
-    """
-    for name in (f"fixed.{archive.name}", f"fixed.{archive.name}.rar", f"rebuilt.{archive.name}"):
-        candidate = archive.parent / name
-        if keep is not None and candidate == keep:
-            continue
-        try:
-            if candidate.exists():
-                candidate.unlink()
-        except OSError:
-            pass
-
-
 def repair_flow(
-    runner: RarRunner,
+    runner: ArchiveRunner,
     archive: Path,
     *,
     password: bytes | None = None,
@@ -750,6 +769,9 @@ def repair_flow(
     """
     notes: list[str] = []
     problems: list[str] = []
+    backend = backend_for(runner)
+    if not backend.SUPPORTS_REPAIR:
+        return False, False, notes, [f"--fix is not supported for {backend.FORMAT} archives"]
     archive = Path(archive)
 
     # free space for the fixed copy next to the archive
@@ -763,12 +785,13 @@ def repair_flow(
 
     print(f"repairing {archive.name} via the recovery record ...", flush=True)
     try:
-        fixed = rar_runner.repair(
-            runner, archive, password=password, raw_sink=_wrap_raw_sink(raw_sink, f"rar r {archive.name}")
+        fixed = backend.repair(
+            runner, archive, password=password,
+            raw_sink=_wrap_raw_sink(raw_sink, f"{backend.FORMAT} r {archive.name}", password),
         )
     except RuntimeError as exc:
-        _repair_leftovers(archive)
-        return False, False, notes, [f"repair failed: {exc}"]
+        backend.cleanup_repair_artifacts(archive)
+        return False, False, notes, redact([f"repair failed: {exc}"], password)
 
     ok = True
     # one listing of the fixed copy: feeds both the test indicator and the
@@ -779,14 +802,17 @@ def repair_flow(
         ok = False
     total_files, cum_bytes, total_bytes = _test_totals(fixed_entries or [])
     print(f"testing repaired copy {fixed.name} ...", flush=True)
-    tester = PercentProgress("rar t (repaired)", total_files, cum_bytes=cum_bytes, total_bytes=total_bytes)
+    label = f"{backend.TEST_LABEL} (repaired)"
+    tester = PercentProgress(label, total_files, cum_bytes=cum_bytes,
+                             total_bytes=total_bytes,
+                             counter=backend.entry_counter(testing=True))
     try:
-        fixed_exit = rar_runner.test_archive(
+        fixed_exit = backend.test_archive(
             runner,
             fixed,
             progress_callback=tester,
             password=password,
-            raw_sink=_wrap_raw_sink(raw_sink, f"rar t (repaired) {fixed.name}"),
+            raw_sink=_wrap_raw_sink(raw_sink, f"{label} {fixed.name}", password),
         )
     finally:
         tester.finish()
@@ -830,11 +856,11 @@ def repair_flow(
             fixed.unlink()
         except OSError:
             pass
-        _repair_leftovers(archive)
+        backend.cleanup_repair_artifacts(archive)
         return False, False, notes, problems
 
     os.replace(winapi_path(fixed), winapi_path(archive))
-    _repair_leftovers(archive)  # e.g. a rebuilt.<name> from an earlier salvage
+    backend.cleanup_repair_artifacts(archive)
     written, _ = write_sidecar_with_progress(archive, backup_existing=True)
     if written:
         notes.append("repaired via recovery record; sidecar updated")
@@ -932,7 +958,8 @@ def _analyze_main_chain(
         m = r.manifest
         if m is None or m.archive_type != "diff":
             continue
-        prev = by_name.get(m.previous_filename or "")
+        prev_name = m.previous_filename or ""
+        prev = by_name.get(prev_name)
         tolerated = (
             prev is None
             and full_name is None
@@ -955,7 +982,7 @@ def _analyze_main_chain(
         reason = None
         if prev is None or prev.manifest is None:
             reason = f"previous archive {m.previous_filename!r} is missing or unreadable"
-        elif m.previous_filename == r.archive.name or m.previous_filename >= r.archive.name:
+        elif prev_name >= r.archive.name:
             reason = "forward or self previous_filename link is invalid (GAP)"
         elif m.previous_filename != prev.manifest.filename:
             reason = "previous_filename does not match the referenced manifest filename (GAP)"
@@ -971,7 +998,7 @@ def _analyze_main_chain(
             r.chain_reason = reason
             gaps.append((r.archive.name, reason))
         else:
-            valid.setdefault(prev.archive.name, []).append(r)
+            valid.setdefault(prev_name, []).append(r)
     roots = sorted(
         (r for r in reports if r.manifest and r.manifest.archive_type == "full"), key=lambda r: r.archive.name
     )
@@ -1010,15 +1037,18 @@ def _analyze_main_chain(
         children = valid.get(parent, [])
         if not children:
             continue
-        keys = [_created_sort_key(c.manifest.created_utc) for c in children]
-        if any(key is None for key in keys):
+        # Only readable diff manifests enter the child lists above.
+        child_manifests = {c.archive.name: c.manifest for c in children if c.manifest is not None}
+        keys = {name: _created_sort_key(m.created_utc) for name, m in child_manifests.items()}
+        if any(key is None for key in keys.values()):
             for c in children:
                 c.chain_status = "FAILED"
                 reason = "invalid created_utc; fork winner cannot be selected"
                 c.chain_problems.append(reason)
                 c.chain_reason = reason
             continue
-        winner = min(children, key=lambda c: (_created_sort_key(c.manifest.created_utc), c.archive.name))
+        winner = min(children, key=lambda c: (keys[c.archive.name], c.archive.name))
+        winner_utc = child_manifests[winner.archive.name].created_utc
         rejected = [c for c in children if c is not winner]
         descendants: dict[str, list[str]] = {}
         for child in rejected:
@@ -1041,18 +1071,18 @@ def _analyze_main_chain(
                     )
             child.chain_status = "FORK"
             child.chain_label = "FORK"
-            child.fork_parent = child.manifest.previous_filename
+            child.fork_parent = child_manifests[child.archive.name].previous_filename
             child.fork_winner = winner.archive.name
             child.chain_reason = (
                 f"fork child of {parent} rejected; {winner.archive.name} selected "
-                f"({winner.manifest.created_utc} UTC)"
+                f"({winner_utc} UTC)"
             )
             child.chain_problems.append(child.chain_reason)
         if rejected:
             fork_details.append(ForkDetail(
                 parent=parent, winner=winner.archive.name,
-                winner_utc=winner.manifest.created_utc,
-                rejected=[(c.archive.name, c.manifest.created_utc) for c in rejected],
+                winner_utc=winner_utc,
+                rejected=[(c.archive.name, child_manifests[c.archive.name].created_utc) for c in rejected],
                 descendants=descendants,
             ))
         if is_main_parent:
@@ -1124,7 +1154,7 @@ def _print_chain_analysis(analysis: ChainAnalysis) -> None:
 
 
 def verify_chain(
-    runner: RarRunner,
+    runner: ArchiveRunner,
     epoch_dir: Path,
     *,
     fix: bool,
@@ -1135,6 +1165,9 @@ def verify_chain(
     raw_sink: Callable[[str, object], None] | None = None,
 ) -> list[VerifyReport]:
     """Analyze every manifest first, then snapshots and archive contents."""
+    backend = backend_for(runner)
+    if fix and not backend.SUPPORTS_REPAIR:
+        raise EpochError(f"--fix is not supported for {backend.FORMAT} archives")
     archives = chain.epoch_archives(epoch_dir)
     if not archives:
         raise EpochError(f"epoch {Path(epoch_dir).name} contains no archives")
@@ -1178,7 +1211,7 @@ def verify_chain(
         reports.append(report)
 
     # Phase 2: resolve references and emit linkage diagnostics before touching
-    # snapshots, listings, hashes, or rar t.
+    # snapshots, listings, hashes, or integrity tests.
     analysis = _analyze_main_chain(reports, full_name)
     for report in reports:
         if report.chain_status in ("unchecked", "OK") and report.chain_problems:
@@ -1194,7 +1227,7 @@ def verify_chain(
     # Linkage-only deliberately stops here; sha256 mode also avoids snapshots.
     if check == "chain":
         for report in reports:
-            report.notes.append(_CHAIN_ONLY_NOTE)
+            report.notes.append(_CHAIN_ONLY_NOTE.format(test_label=backend.TEST_LABEL))
             report.content_status = "NOT CHECKED"
             report.problems.extend(p for p in report.chain_problems if p not in report.problems)
             report.ok = not report.problems

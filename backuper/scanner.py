@@ -5,7 +5,7 @@ and records every archivable file as a :class:`~backuper.models.FileEntry`.
 
 Long paths
     Every filesystem operation goes through
-    :func:`backuper.rar_runner.winapi_path` prefixed paths. Relative ``fn``
+    :func:`backuper.archive_backend.winapi_path` prefixed paths. Relative ``fn``
     values are computed by string slicing from the prefixed root length
     (``os.path.relpath`` cannot parse ``\\\\?\\`` paths) and use forward
     slashes.
@@ -58,10 +58,10 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from backuper.archive_backend import winapi_path
 from backuper.config import Config, normalize_exclude_dir
 from backuper.errors import PreflightError
 from backuper.models import FileEntry, Snapshot
-from backuper.rar_runner import winapi_path
 
 # Reparse tags that mean "a link": skip the entry entirely. Any other
 # reparse tag (e.g. OneDrive placeholders) is a normal file/dir for us.

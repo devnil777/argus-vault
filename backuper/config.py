@@ -9,7 +9,8 @@ Schema::
                                      # (quote Windows paths with YAML single quotes)
     lock_check_extensions: [".pst"]  # optional; files with these exts are probed
                                      # for read-locks before archiving
-    compression: 3                   # optional int 0..5, default 3 (RAR -m level)
+    archiver: rar                    # rar or 7z; omitted means rar
+    compression: 3                   # optional int 0..5, default 3
     allow_shared_files: true         # optional bool, diff only: skip files another
                                      # process holds open instead of failing the diff
 
@@ -55,6 +56,7 @@ from pathlib import Path
 
 import yaml
 
+from backuper.archive_backend import FORMATS
 from backuper.errors import ConfigError
 
 CONFIG_NAME = "config.yaml"
@@ -69,6 +71,7 @@ _KNOWN_KEYS = frozenset({
     "exclude_dirs",
     "lock_check_extensions",
     "compression",
+    "archiver",
     "recipient_public_key",
     "allow_shared_files",
 })
@@ -116,7 +119,8 @@ class Config:
     exclude_extensions: list[str]    # normalized lowercase ".tmp" form
     exclude_dirs: list[str]          # normalized lowercase names/Windows paths, no trailing separators
     lock_check_extensions: list[str]  # normalized lowercase ".pst" form
-    compression: int                 # 0..5 (RAR -m level)
+    compression: int                 # 0..5
+    archiver: str = field(default="rar", kw_only=True)
     # Encryption key (None == legacy unencrypted config): canonical PEM
     # text + stable short key id; public half only, repr-safe.
     recipient_public_pem: str | None = field(default=None, kw_only=True)
@@ -238,6 +242,13 @@ def config_from_bytes(data: bytes) -> Config:
     return _build_config(parsed, Path("<embedded config>"), bytes(data))
 
 
+def _parse_archiver(data: dict, path: Path) -> str:
+    archiver = data.get("archiver", "rar")
+    if not isinstance(archiver, str) or archiver not in FORMATS:
+        raise ConfigError(f"config file {path}: 'archiver' must be one of {FORMATS}, got {archiver!r}")
+    return archiver
+
+
 def _build_config(data: object, path: Path, raw: bytes) -> Config:
     """Validate a parsed YAML payload and build the :class:`Config`.
 
@@ -307,6 +318,7 @@ def _build_config(data: object, path: Path, raw: bytes) -> Config:
         exclude_dirs=exclude_dirs,
         lock_check_extensions=lock_check_extensions,
         compression=compression,
+        archiver=_parse_archiver(data, path),
         recipient_public_pem=recipient_public_pem,
         recipient_key_id=recipient_key_id,
         allow_shared_files=allow_shared_files,
@@ -316,7 +328,7 @@ def _build_config(data: object, path: Path, raw: bytes) -> Config:
 
 
 def semantic_key(cfg: Config) -> tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...],
-                                       int, str | None]:
+                                       int, str, str | None]:
     """Hashable value capturing configuration semantics.
 
     Used to compare the job config against the config embedded in the
@@ -333,6 +345,7 @@ def semantic_key(cfg: Config) -> tuple[str, tuple[str, ...], tuple[str, ...], tu
         tuple(sorted(cfg.exclude_dirs)),
         tuple(sorted(cfg.lock_check_extensions)),
         cfg.compression,
+        cfg.archiver,
         cfg.recipient_key_id,
     )
 
@@ -403,6 +416,7 @@ def rewrite_config_with_public_keys(
     if unknown:
         raise ConfigError(f"config file {path}: unknown key(s): {', '.join(unknown)}")
 
+    _parse_archiver(data, path)
     new_recipient = bytes(recipient_public_pem).decode("ascii").strip()
 
     existing = data.get("recipient_public_key")

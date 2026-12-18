@@ -4,17 +4,19 @@ Commands are flat sub-commands of a single entry point::
 
     python -m backuper init    [<dir>] [--source PATH] [--generate-keys]
     python -m backuper keygen  <dir> [--force]
-    python -m backuper full    [<dir>] [--rar PATH]
-    python -m backuper diff    [<dir>] [--epoch NAME] [--rar PATH]
+    python -m backuper full    [<dir>] [--rar PATH] [--7z PATH]
+    python -m backuper diff    [<dir>] [--epoch NAME] [--rar PATH] [--7z PATH]
                                [--allow-shared-files | --no-allow-shared-files]
-    python -m backuper verify  [<dir>] [--epoch NAME] [--chain] [--fix] [--accept-new-hash] [--rar PATH]
-                              [--check {sha256,rar,chain}] [--recipient-private-key PATH]
-    python -m backuper list    [<dir>] [--rar PATH]
-    python -m backuper password <archive.rar> [--keys-dir PATH] [--rar PATH] [--recipient-private-key PATH]
-    python -m backuper diagnose [--rar PATH] [--keep] [-v]
+    python -m backuper verify  [<dir>] [--epoch NAME] [--chain] [--fix] [--accept-new-hash]
+                              [--rar PATH] [--7z PATH] [--check {sha256,archive,rar,chain}]
+                              [--recipient-private-key PATH]
+    python -m backuper list    [<dir>] [--rar PATH] [--7z PATH]
+    python -m backuper password <archive> [--keys-dir PATH] [--rar PATH] [--7z PATH]
+                                [--recipient-private-key PATH]
+    python -m backuper diagnose [--archiver {rar,7z,all}] [--rar PATH] [--7z PATH] [--keep] [-v]
     python -m backuper schedule add <dir> {diff|full}
         (--daily HH:MM | --weekly DAYS --at HH:MM | --interval MINUTES)
-        [--exe PATH] [--rar PATH] [--force] [--no-start-when-available]
+        [--exe PATH] [--rar PATH] [--7z PATH] [--force] [--no-start-when-available]
         [--allow-shared-files | --no-allow-shared-files]   (diff only)
     python -m backuper schedule remove <dir> [--kind diff|full|all]
     python -m backuper schedule show [<dir>] [--kind diff|full|all]
@@ -29,8 +31,8 @@ to <job>\\.schedule.log.
 
 Exit codes follow the project convention:
     0 - success
-    1 - preflight failed (rar not found, source missing, bad job dir layout)
-    2 - RAR failed (a run failed, a diagnostics check failed, interrupted run)
+    1 - preflight failed (archiver not found, source missing, bad job dir layout)
+    2 - archiver failed (a run failed, a diagnostics check failed, interrupted run)
     3 - verification failed
     4 - job lock held by another backuper process
     5 - config/command line error
@@ -45,28 +47,42 @@ import sys
 from datetime import UTC, datetime
 
 from backuper import __version__
-from backuper.errors import BackuperError, NoOpResult
+from backuper.errors import BackuperError, ConfigError, NoOpResult
 
 
 def _add_diagnose_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--archiver", choices=("rar", "7z", "all"),
+                        help="run diagnostics for RAR, 7-Zip or both (default: rar unless --7z is given)")
     parser.add_argument("--rar", metavar="PATH", default=None,
                         help="path to Rar.exe (default: search near the script, then PATH)")
+    parser.add_argument("--7z", dest="seven_zip", metavar="PATH",
+                        help="path to 7z.exe (use --archiver all to supply both paths)")
     parser.add_argument("--keep", action="store_true",
                         help="keep the temporary diagnostics directory")
     parser.add_argument("-v", "--verbose", action="store_true",
                         help="show details for passed checks too")
 
 
-def _add_dir_and_rar(parser: argparse.ArgumentParser, dir_help: str) -> None:
-    parser.add_argument("dir", nargs="?", default=".", metavar="dir", help=dir_help)
-    parser.add_argument("--rar", metavar="PATH", default=None,
-                        help="path to Rar.exe (default: search near the script, then PATH)")
+def _add_archiver_paths(parser: argparse.ArgumentParser) -> None:
+    paths = parser.add_argument_group(
+        "archiver paths", "Both paths may be supplied. They do not select the archive format.")
+    paths.add_argument("--rar", metavar="PATH",
+                       help="path to Rar.exe (default: search near the script, then PATH)")
+    paths.add_argument("--7z", dest="seven_zip", metavar="PATH", help="path to 7z.exe")
+
+
+def _add_job_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("dir", nargs="?", default=".", metavar="dir",
+                        help="backup job directory (default: current directory)")
+    _add_archiver_paths(parser)
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="backuper",
-        description="RAR-based backup tool with full/diff epoch chains.",
+        description="RAR and 7-Zip backups with full/diff epoch chains. "
+                    "Set archiver in config.yaml to rar or 7z. New jobs use 7z; "
+                    "configs without archiver use rar.",
     )
     parser.add_argument("--version", action="version", version=f"backuper {__version__}")
     sub = parser.add_subparsers(dest="command", metavar="<command>")
@@ -88,13 +104,13 @@ def build_parser() -> argparse.ArgumentParser:
                         help="overwrite the existing private key file and config key")
 
     full = sub.add_parser("full", help="start a new epoch with a full archive")
-    _add_dir_and_rar(full, "backup job directory (default: current directory)")
+    _add_job_args(full)
     full.add_argument("--dry-run", action="store_true",
                       help="scan and print statistics without creating an archive")
     full.add_argument("--scheduled", action="store_true", help=argparse.SUPPRESS)
 
     diff = sub.add_parser("diff", help="append a diff archive to the epoch tip")
-    _add_dir_and_rar(diff, "backup job directory (default: current directory)")
+    _add_job_args(diff)
     diff.add_argument("--epoch", metavar="NAME", default=None,
                       help="epoch to append to, YYYY-MM-DD (default: the latest)")
     diff.add_argument("--dry-run", action="store_true",
@@ -111,40 +127,39 @@ def build_parser() -> argparse.ArgumentParser:
                              "it is shared (explicit override)")
 
     verify = sub.add_parser("verify", help="verify the tip archive or the whole chain")
-    _add_dir_and_rar(verify, "backup job directory (default: current directory)")
+    _add_job_args(verify)
     verify.add_argument("--epoch", metavar="NAME", default=None,
                         help="epoch to verify, YYYY-MM-DD (default: the latest)")
     verify.add_argument("--chain", action="store_true",
                         help="verify every archive of the epoch incl. chain linkage")
     verify.add_argument("--fix", action="store_true",
-                        help="repair damaged archives via the recovery record")
+                        help="repair damaged archives via the recovery record (RAR only)")
     verify.add_argument("--accept-new-hash", action="store_true",
                         help="accept a changed archive hash and regenerate its "
                              "sha256 sidecar (with .bak backup); with the default "
                              "mode only after all structural checks pass, with "
                              "--check sha256 unconditionally")
-    verify.add_argument("--check", choices=("sha256", "rar", "chain"), default=None,
-                        help="sha256 = hash-only (no metadata/rar t; needs no "
-                             "Rar.exe), rar = rar t + structure (no sha256 "
-                             "sidecar), chain = linkage-only (no hashes/rar "
-                             "t; implies chain scope); default = "
-                             "full checks: sha256 + listing + rar t + structure")
+    verify.add_argument("--check", choices=("sha256", "archive", "rar", "chain"),
+                        help="sha256 = hash only (no archiver required), "
+                             "archive = archive test + structure without sha256 "
+                             "(rar is a legacy alias), chain = linkage only "
+                             "(implies --chain); default = sha256 + listing + "
+                             "archive test + structure")
     verify.add_argument("--recipient-private-key", metavar="PATH", default=None,
                         help="path to recipient_private.pem")
     lst = sub.add_parser("list", help="list epochs and their archives")
-    _add_dir_and_rar(lst, "backup job directory (default: current directory)")
+    _add_job_args(lst)
 
-    diag = sub.add_parser("diagnose", help="run RAR self-diagnostics")
+    diag = sub.add_parser("diagnose", help="run RAR or 7-Zip self-diagnostics")
     _add_diagnose_args(diag)
 
     password = sub.add_parser(
         "password", help="print the password of an encrypted archive to stdout")
-    password.add_argument("archive", metavar="archive", help="path to the archive (.rar)")
+    password.add_argument("archive", metavar="archive", help="path to the archive (.rar or .7z)")
     password.add_argument("--keys-dir", metavar="PATH", default=None,
                           help="job directory holding config.yaml + the private key file "
                                "(default: walk up from the archive's directory)")
-    password.add_argument("--rar", metavar="PATH", default=None,
-                          help="path to Rar.exe (default: search near the script, then PATH)")
+    _add_archiver_paths(password)
     password.add_argument("--recipient-private-key", metavar="PATH", default=None,
                           help="path to recipient_private.pem")
 
@@ -171,8 +186,7 @@ def build_parser() -> argparse.ArgumentParser:
                            help="maximum minutes to wait after the daily trigger (requires --idle)")
     sched_add.add_argument("--exe", metavar="PATH", default=None,
                            help="executable to schedule (default: this backuper)")
-    sched_add.add_argument("--rar", metavar="PATH", default=None,
-                           help="path to Rar.exe (default: search near the script, then PATH)")
+    _add_archiver_paths(sched_add)
     sched_add.add_argument("--force", action="store_true",
                            help="overwrite an existing backuper task")
     sched_add.add_argument("--no-start-when-available", action="store_true",
@@ -207,6 +221,29 @@ def _print_scheduled_header(command: str) -> None:
     print(f"[{ts}] backuper {command} start")
 
 
+def _run_diagnose(args: argparse.Namespace) -> int:
+    archiver = args.archiver or ("7z" if args.seven_zip is not None else "rar")
+    if archiver == "rar" and args.seven_zip is not None:
+        raise ConfigError("--7z cannot be combined with --archiver rar")
+    if archiver == "7z" and args.rar is not None:
+        raise ConfigError("--rar requires --archiver all when also selecting 7-Zip")
+
+    exit_code = 0
+    for name in (("rar", "7z") if archiver == "all" else (archiver,)):
+        try:
+            if name == "rar":
+                from backuper import diagnose  # noqa: PLC0415
+                result = diagnose.run(args.rar, keep=args.keep, verbose=args.verbose)
+            else:
+                from backuper import diagnose_7z  # noqa: PLC0415
+                result = diagnose_7z.run(args.seven_zip, keep=args.keep, verbose=args.verbose)
+        except Exception as exc:  # noqa: BLE001 — one failed suite must not prevent the next
+            print(f"error: {name} diagnostics failed: {exc}", file=sys.stderr)
+            result = exc.exit_code if isinstance(exc, BackuperError) else 2
+        exit_code = exit_code or result
+    return exit_code
+
+
 def _run_schedule(args: argparse.Namespace) -> int:
     """Dispatch the schedule sub-commands."""
     from backuper import scheduler  # noqa: PLC0415 — lazy: startup speed
@@ -216,7 +253,7 @@ def _run_schedule(args: argparse.Namespace) -> int:
             args.daily, args.weekly, args.at, args.interval,
             idle=args.idle, idle_timeout=args.idle_timeout)
         name = scheduler.create_task(
-            args.dir, args.kind, spec, exe=args.exe, rar=args.rar,
+            args.dir, args.kind, spec, exe=args.exe, rar=args.rar, seven_zip=args.seven_zip,
             force=args.force, start_when_available=not args.no_start_when_available,
             allow_shared_files=args.allow_shared_files)
         print(f"created task {name}")
@@ -250,48 +287,51 @@ def _run_schedule(args: argparse.Namespace) -> int:
 
 
 def _run_command(args: argparse.Namespace) -> int:
-    """Dispatch the job commands; translate errors to exit codes.
+    """Dispatch CLI commands and translate errors to exit codes.
 
-    runner/diagnose are imported lazily: startup stays fast and a broken
-    orchestration layer cannot affect `diagnose`.
+    Lazy imports keep startup fast and let `diagnose` run without loading
+    the job runner.
     """
     try:
+        if args.command == "diagnose":
+            return _run_diagnose(args)
         if args.command == "init":
             from backuper import runner  # noqa: PLC0415 — lazy: startup speed
             return runner.cmd_init(args.dir, args.source, generate_keys=args.generate_keys)
         if args.command == "keygen":
             from backuper import runner  # noqa: PLC0415
             return runner.cmd_keygen(args.dir, force=args.force)
+        if args.command == "schedule":
+            return _run_schedule(args)
+        paths = {"seven_zip_path": args.seven_zip} if args.seven_zip is not None else {}
         if args.command == "password":
             from backuper import runner  # noqa: PLC0415
             return runner.cmd_password(
                 args.archive, rar_path=args.rar, keys_dir=args.keys_dir,
-                recipient_private_key_path=args.recipient_private_key)
+                recipient_private_key_path=args.recipient_private_key, **paths)
         if args.command == "full":
             from backuper import runner  # noqa: PLC0415
             if args.scheduled:
                 _print_scheduled_header("full")
             return runner.cmd_full(args.dir, args.rar, dry_run=args.dry_run,
-                                   progress=not args.scheduled)
+                                   progress=not args.scheduled, **paths)
         if args.command == "diff":
             from backuper import runner  # noqa: PLC0415
             if args.scheduled:
                 _print_scheduled_header("diff")
             return runner.cmd_diff(args.dir, args.epoch, args.rar,
                                    dry_run=args.dry_run, progress=not args.scheduled,
-                                   allow_shared_files=args.allow_shared_files)
+                                   allow_shared_files=args.allow_shared_files, **paths)
         if args.command == "verify":
             from backuper import runner  # noqa: PLC0415
             return runner.cmd_verify(
                 args.dir, args.epoch, chain_mode=args.chain, fix=args.fix,
                 accept_new_hash=args.accept_new_hash, rar_path=args.rar,
                 recipient_private_key_path=args.recipient_private_key,
-                check=args.check)
+                check=args.check, **paths)
         if args.command == "list":
             from backuper import runner  # noqa: PLC0415
-            return runner.cmd_list(args.dir, rar_path=args.rar)
-        if args.command == "schedule":
-            return _run_schedule(args)
+            return runner.cmd_list(args.dir, rar_path=args.rar, **paths)
     except NoOpResult as exc:
         print(f"no-op: {exc}")
         return 0 if getattr(args, "scheduled", False) else 6
@@ -308,18 +348,15 @@ def _run_command(args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
-        if hasattr(stream, "reconfigure"):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
             try:
-                stream.reconfigure(encoding="utf-8", errors="replace")
+                reconfigure(encoding="utf-8", errors="replace")
             except (OSError, ValueError):  # e.g. a closed stream
                 pass
 
     parser = build_parser()
     args = parser.parse_args(argv)
-
-    if args.command == "diagnose":
-        from backuper import diagnose  # noqa: PLC0415 — lazy: startup speed
-        return diagnose.run(args.rar, keep=args.keep, verbose=args.verbose)
 
     if args.command is not None:
         return _run_command(args)

@@ -28,6 +28,7 @@ def test_init_with_source(tmp_path):
     assert conftest.run_cli(["init", str(job_dir), "--source", str(src)]) == 0
     cfg = load_config(job_dir / "config.yaml")
     assert cfg.source == src  # robust against YAML escaping
+    assert cfg.archiver == "7z"
 
 
 def test_init_bad_source_exits1(tmp_path, capsys):
@@ -47,7 +48,6 @@ def test_init_twice_second_fails(tmp_path):
     assert config_path.read_bytes() == before  # never overwritten
 
 
-@pytest.mark.skipif(conftest.RAR_PATH is None, reason="Rar.exe not found")
 def test_full_refuses_unedited_template(tmp_path):
     job_dir = tmp_path / "job"
     assert conftest.run_cli(["init", str(job_dir)]) == 0
@@ -55,11 +55,15 @@ def test_full_refuses_unedited_template(tmp_path):
 
 
 @pytest.mark.skipif(conftest.RAR_PATH is None, reason="Rar.exe not found")
-def test_init_then_full_e2e(tmp_path):
+def test_init_then_explicit_rar_full_e2e(tmp_path):
     src = tmp_path / "src"
     src.mkdir()
     (src / "a.txt").write_text("x", encoding="utf-8")
     job_dir = tmp_path / "job"
     assert conftest.run_cli(["init", str(job_dir), "--source", str(src)]) == 0
+    config = job_dir / "config.yaml"
+    text = config.read_text(encoding="utf-8")
+    assert "archiver: 7z" in text
+    config.write_text(text.replace("archiver: 7z", "archiver: rar"), encoding="utf-8")
     assert conftest.run_cli(["full", str(job_dir)]) == 0
     assert list(job_dir.glob("*/*_full.rar"))
