@@ -1,15 +1,12 @@
 """End-to-end diagnostics with a real Windows 7-Zip installation."""
 
 import os
-import shutil
 import sys
 import tempfile
-from pathlib import Path
 
 import pytest
-from conftest import PROJECT_ROOT
 
-from backuper import diagnose_7z
+from backuper import diagnose_7z, sevenzip_runner
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows only")
 
@@ -17,16 +14,10 @@ pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows only")
 @pytest.fixture()
 def seven_zip(tmp_path, monkeypatch):
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
-    candidates = [PROJECT_ROOT / "7z" / "7z.exe"]
-    if installed := shutil.which("7z.exe"):
-        candidates.append(Path(installed))
-    for key in ("ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"):
-        if root := os.getenv(key):
-            candidates.append(Path(root) / "7-Zip" / "7z.exe")
-    for exe in candidates:
-        if exe.is_file():
-            return exe
-    pytest.skip("7z.exe not found")
+    try:
+        return sevenzip_runner.find_7z()
+    except FileNotFoundError:
+        pytest.skip("7z.exe not found")
 
 
 @pytest.mark.parametrize("keep", [False, True])
