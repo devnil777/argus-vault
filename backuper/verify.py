@@ -39,11 +39,13 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import shutil
 import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 
 from backuper import chain, crypto, diffing, rar_runner
@@ -68,10 +70,8 @@ from backuper.rar_runner import RarRunner, read_service_member, winapi_path
 from backuper.scanner import leaves
 
 # Mode disclaimers printed as report notes (exact text is user-facing).
-_SHA256_ONLY_NOTE = (
-    "check: sha256 only (archive content and manifest were not verified)")
-_CHAIN_ONLY_NOTE = (
-    "check: linkage-only (sha256 and rar t were not verified)")
+_SHA256_ONLY_NOTE = "check: sha256 only (archive content and manifest were not verified)"
+_CHAIN_ONLY_NOTE = "check: linkage-only (sha256 and rar t were not verified)"
 
 
 @dataclass
@@ -81,17 +81,47 @@ class VerifyReport:
     archive: Path
     ok: bool
     repaired: bool = False
-    notes: list[str] = field(default_factory=list)     # informational
+    notes: list[str] = field(default_factory=list)  # informational
     problems: list[str] = field(default_factory=list)  # reasons for failure
     # Loaded metadata (None when unreadable); used by verify_chain for the
     # linkage and diff-expectation checks without re-reading the archive.
     manifest: Manifest | None = None
     snapshot: Snapshot | None = None
+    chain_status: str = "unchecked"
+    content_status: str = "unchecked"
+    off_main: bool = False
+    chain_problems: list[str] = field(default_factory=list)
+    content_problems: list[str] = field(default_factory=list)
+    chain_reason: str | None = None
+    sha256_status: str = "-"
+    rar_status: str = "-"
+    files_status: str = "-"
+    chain_label: str = "-"
+    missing_full: str | None = None
+    fork_parent: str | None = None
+    fork_winner: str | None = None
+
+
+@dataclass
+class ForkDetail:
+    parent: str
+    winner: str
+    winner_utc: str
+    rejected: list[tuple[str, str]]
+    descendants: dict[str, list[str]]
+
+
+@dataclass
+class ChainAnalysis:
+    main: list[str]
+    gaps: list[tuple[str, str]]
+    forks: list[ForkDetail]
 
 
 # ---------------------------------------------------------------------------
 # Encrypted-archive unlock (DEK unwrap)
 # ---------------------------------------------------------------------------
+
 
 class ArchiveUnlockError(VerificationError):
     """An encrypted archive's password could not be derived from its manifest.
@@ -121,14 +151,12 @@ def resolve_archive_password(
     """
     wrapped_entries = manifest.wrapped_keys or []
     if not wrapped_entries:
-        raise ArchiveUnlockError("manifest has no wrapped_keys; the archive "
-                                 "password cannot be derived")
+        raise ArchiveUnlockError("manifest has no wrapped_keys; the archive password cannot be derived")
     chosen = None
     if recipient_key_id is not None:
         chosen = next(
-            (item for item in wrapped_entries
-             if item.get("recipient_key_id") == recipient_key_id),
-            None)
+            (item for item in wrapped_entries if item.get("recipient_key_id") == recipient_key_id), None
+        )
     if chosen is None:
         chosen = wrapped_entries[0]
     try:
@@ -140,13 +168,14 @@ def resolve_archive_password(
         return crypto.password_for_rar(dek)
     except crypto.CryptoError as exc:
         raise ArchiveUnlockError(
-            "cannot unwrap the archive password with the provided recipient "
-            f"private key: {exc}") from exc
+            f"cannot unwrap the archive password with the provided recipient private key: {exc}"
+        ) from exc
 
 
 # ---------------------------------------------------------------------------
 # Per-archive verification
 # ---------------------------------------------------------------------------
+
 
 def _tail(text: str, lines: int = 10) -> str:
     """Last non-empty lines of a command output, for error messages."""
@@ -171,57 +200,49 @@ def _verify_sha256_only(report: VerifyReport, *, accept_new_hash: bool) -> None:
     reported as a problem instead of escaping (the archive can still be a
     valid backup, but its hash cannot be checked).
     """
+    report.sha256_status = "FAILED"
     sidecar = Path(str(report.archive) + ".sha256")
     if not sidecar.is_file():
-        report.notes.append(
-            "sha256 sidecar is missing (archive can still be valid)")
+        report.notes.append("sha256 sidecar is missing (archive can still be valid)")
         try:
-            actual = hash_file_with_progress(
-                report.archive, "the sha256 sidecar", label="sha256 sidecar")
+            actual = hash_file_with_progress(report.archive, "the sha256 sidecar", label="sha256 sidecar")
         except OSError as exc:
-            report.problems.append(
-                f"cannot read the archive for the sha256 check: {exc}")
+            report.problems.append(f"cannot read the archive for the sha256 check: {exc}")
             return
         written, _ = write_sidecar_with_progress(report.archive, digest=actual)
         if not written:
-            report.problems.append(
-                "sha256 sidecar could not be written after successful "
-                "verification")
+            report.problems.append("sha256 sidecar could not be written after successful verification")
             return
+        report.sha256_status = "SKIPPED"
         report.notes.append(
-            "sha256 sidecar was missing and has been regenerated after "
-            "successful verification")
+            "sha256 sidecar was missing and has been regenerated after successful verification"
+        )
         return
 
     expected_hash = read_sidecar_hash(report.archive)
     if expected_hash is None:
         report.notes.append("sha256 sidecar is malformed")
     try:
-        actual = hash_file_with_progress(
-            report.archive, "the sha256 check", label="sha256 check")
+        actual = hash_file_with_progress(report.archive, "the sha256 check", label="sha256 check")
     except OSError as exc:
-        report.problems.append(
-            f"cannot read the archive for the sha256 check: {exc}")
+        report.problems.append(f"cannot read the archive for the sha256 check: {exc}")
         return
     if expected_hash is not None and actual == expected_hash:
+        report.sha256_status = "OK"
         return
 
-    report.problems.append(
-        "sha256 mismatch: archive content differs from its sidecar")
+    report.problems.append("sha256 mismatch: archive content differs from its sidecar")
     if not accept_new_hash:
         return
-    written, _ = write_sidecar_with_progress(
-        report.archive, digest=actual, backup_existing=True)
+    written, _ = write_sidecar_with_progress(report.archive, digest=actual, backup_existing=True)
     if not written:
-        report.problems.append(
-            "sha256 sidecar could not be regenerated after successful "
-            "verification")
+        report.problems.append("sha256 sidecar could not be regenerated after successful verification")
         return
-    report.notes.append(
-        "sha256 sidecar regenerated (new hash accepted)")
+    report.sha256_status = "SKIPPED"
+    report.notes.append("sha256 sidecar regenerated (new hash accepted)")
     report.problems = [
-        p for p in report.problems
-        if "sha256 mismatch: archive content differs from its sidecar" not in p]
+        p for p in report.problems if "sha256 mismatch: archive content differs from its sidecar" not in p
+    ]
 
 
 def verify_archive(
@@ -255,6 +276,12 @@ def verify_archive(
     no partial results.
     """
     report = VerifyReport(archive=Path(archive), ok=True)
+    # Selected stages stay SKIPPED until reached; "-" is reserved for other modes.
+    report.content_status = "NOT CHECKED" if check == "chain" else "FAILED"
+    if check in ("all", "sha256"):
+        report.sha256_status = "SKIPPED"
+    if check in ("all", "rar"):
+        report.rar_status = report.files_status = "SKIPPED"
 
     # 1. exists -----------------------------------------------------------
     if not report.archive.is_file():
@@ -267,6 +294,8 @@ def verify_archive(
         report.notes.append(_SHA256_ONLY_NOTE)
         _verify_sha256_only(report, accept_new_hash=accept_new_hash)
         report.ok = not report.problems
+        if report.ok:
+            report.content_status = "HASH ONLY"
         return report
 
     # 2. metadata (fast; also feeds the rar t indicator) ----------------------
@@ -275,6 +304,8 @@ def verify_archive(
         manifest = chain.load_manifest(runner, report.archive)
         snapshot = chain.load_snapshot(runner, report.archive)
     except EpochError as exc:
+        if check != "chain":
+            report.files_status = "FAILED"
         report.problems.append(f"manifest/files.json unreadable: {exc}")
         report.ok = False
         return report
@@ -294,9 +325,12 @@ def verify_archive(
     rar_password: bytes | None = None
     if manifest.encryption == ENCRYPTION_DATA:
         rar_password, unlock_problem = _unlock_encrypted_manifest(
-            runner, report.archive, manifest,
+            runner,
+            report.archive,
+            manifest,
             recipient_private_pem=recipient_private_pem,
-            recipient_key_id=recipient_key_id)
+            recipient_key_id=recipient_key_id,
+        )
         if unlock_problem is not None:
             report.problems.append(unlock_problem)
             report.ok = False
@@ -315,19 +349,21 @@ def verify_archive(
             expected_hash = read_sidecar_hash(report.archive)
             if expected_hash is None:
                 report.notes.append("sha256 sidecar is malformed")
-                sha_mismatch = True
-                actual_digest = hash_file_with_progress(
-                    report.archive, "the sha256 check", label="sha256 check")
-            else:
-                actual = hash_file_with_progress(
-                    report.archive, "the sha256 check", label="sha256 check")
-                if actual != expected_hash:
-                    sha_mismatch = True
-                    actual_digest = actual
+            try:
+                actual = hash_file_with_progress(report.archive, "the sha256 check", label="sha256 check")
+            except OSError as exc:
+                report.sha256_status = "FAILED"
+                report.problems.append(f"cannot read the archive for the sha256 check: {exc}")
+                report.ok = False
+                return report
+            sha_mismatch = expected_hash is None or actual != expected_hash
+            report.sha256_status = "FAILED" if sha_mismatch else "OK"
+            actual_digest = actual
 
     # 4. listing (once; feeds both the rar t indicator and the check) --------
     entries = _list_archive(runner, report.archive, raw_sink=raw_sink)
-    if entries is None:      # problem recorded; rar t may still run
+    if entries is None:
+        report.files_status = "FAILED"
         report.problems.append("archive listing failed")
         report.ok = False
         return report
@@ -336,27 +372,35 @@ def verify_archive(
     # 5. rar t --------------------------------------------------------------
     total_files, cum_bytes, total_bytes = _test_totals(entries)
     print(f"testing {report.archive.name} ...", flush=True)
-    tester = PercentProgress("rar t", total_files, cum_bytes=cum_bytes,
-                             total_bytes=total_bytes)
+    tester = PercentProgress("rar t", total_files, cum_bytes=cum_bytes, total_bytes=total_bytes)
     try:
         t_exit = rar_runner.test_archive(
-            runner, report.archive, progress_callback=tester, password=rar_password,
-            raw_sink=_wrap_raw_sink(raw_sink, f"rar t {report.archive.name}"))
+            runner,
+            report.archive,
+            progress_callback=tester,
+            password=rar_password,
+            raw_sink=_wrap_raw_sink(raw_sink, f"rar t {report.archive.name}"),
+        )
     finally:
         tester.finish()
+    report.rar_status = "OK" if t_exit == 0 else "FAILED"
     if t_exit == 3:
         if not fix:
             report.problems.append(
-                "archive is damaged (rar t exit 3) — recovery record may allow "
-                "repair, rerun with --fix")
+                "archive is damaged (rar t exit 3) — recovery record may allow repair, rerun with --fix"
+            )
             report.ok = False
             return report
         ok, repaired, notes, problems = repair_flow(
-            runner, report.archive, password=rar_password,
+            runner,
+            report.archive,
+            password=rar_password,
             recipient_private_pem=recipient_private_pem,
             recipient_key_id=recipient_key_id,
             expected_files=expected_files,
-            check=check, raw_sink=raw_sink)
+            check=check,
+            raw_sink=raw_sink,
+        )
         report.repaired = repaired
         report.notes.extend(notes)
         if not ok:
@@ -366,6 +410,9 @@ def verify_archive(
         # successful repair rewrote archive + sidecar: re-read metadata,
         # listing and re-run structural checks on the replaced archive so
         # the report never reflects stale pre-repair data.
+        report.rar_status = "OK"
+        if check != "rar":
+            report.sha256_status = "SKIPPED"
         post_ok = True
         post_problems: list[str] = []
         new_manifest: Manifest | None = None
@@ -374,35 +421,44 @@ def verify_archive(
             new_manifest = chain.load_manifest(runner, report.archive)
             new_snapshot = chain.load_snapshot(runner, report.archive)
         except EpochError as exc:
+            report.files_status = "FAILED"
             post_ok = False
-            post_problems.append(
-                f"repaired archive metadata unreadable: {exc}")
-        if (post_ok and new_manifest is not None and new_snapshot is not None
-                and new_manifest.encryption == ENCRYPTION_DATA):
+            post_problems.append(f"repaired archive metadata unreadable: {exc}")
+        if (
+            post_ok
+            and new_manifest is not None
+            and new_snapshot is not None
+            and new_manifest.encryption == ENCRYPTION_DATA
+        ):
             _, unlock_problem = _unlock_encrypted_manifest(
-                runner, report.archive, new_manifest,
+                runner,
+                report.archive,
+                new_manifest,
                 recipient_private_pem=recipient_private_pem,
-                recipient_key_id=recipient_key_id)
+                recipient_key_id=recipient_key_id,
+            )
             if unlock_problem is not None:
                 post_ok = False
                 post_problems.append(unlock_problem)
         new_entries = None
         if post_ok:
-            new_entries = _list_archive(
-                runner, report.archive, raw_sink=raw_sink)
+            new_entries = _list_archive(runner, report.archive, raw_sink=raw_sink)
             if new_entries is None:
+                report.files_status = "FAILED"
                 post_ok = False
                 post_problems.append("listing of the repaired archive failed")
         if post_ok and new_manifest is not None and new_snapshot is not None and new_entries is not None:
             if new_manifest.archive_type == "full":
                 post_expectation: dict[str, int] | None = {
-                    e.fn: e.sz for e in new_snapshot.files if not e.skipped}
+                    e.fn: e.sz for e in new_snapshot.files if not e.skipped
+                }
             else:
                 post_expectation = expected_files
             post_problems += _structural_check(
-                runner, report.archive, new_manifest, new_snapshot,
-                post_expectation, new_entries)
+                runner, report.archive, new_manifest, new_snapshot, post_expectation, new_entries
+            )
             if post_problems:
+                report.files_status = "FAILED"
                 post_ok = False
         if post_ok and new_manifest is not None and new_snapshot is not None and new_entries is not None:
             manifest = new_manifest
@@ -415,10 +471,8 @@ def verify_archive(
             skip_structure = True
         else:
             report.problems.extend(post_problems)
-            report.problems.append(
-                "repaired archive failed post-repair verification")
-            report.notes.append(
-                "repaired archive failed post-repair verification")
+            report.problems.append("repaired archive failed post-repair verification")
+            report.notes.append("repaired archive failed post-repair verification")
             report.ok = False
             return report
     elif t_exit != 0:
@@ -432,64 +486,66 @@ def verify_archive(
         report.ok = False
         return report
     elif sha_mismatch:
-        report.problems.append(
-            "sha256 mismatch: archive content differs from its sidecar")
+        report.problems.append("sha256 mismatch: archive content differs from its sidecar")
         report.ok = False
         # the archive passed rar t, so also show the structural result
 
     # 6. structure ----------------------------------------------------------
     if not skip_structure:
         if manifest.archive_type == "full":
-            expectation: dict[str, int] | None = {
-                e.fn: e.sz for e in snapshot.files if not e.skipped}
+            expectation: dict[str, int] | None = {e.fn: e.sz for e in snapshot.files if not e.skipped}
         else:
             expectation = expected_files
-        problems = _structural_check(
-            runner, report.archive, manifest, snapshot, expectation, entries)
+        problems = _structural_check(runner, report.archive, manifest, snapshot, expectation, entries)
         if problems:
+            report.files_status = "FAILED"
             report.problems.extend(problems)
             report.ok = False
             return report
+
+    report.files_status = "PARTIAL" if manifest.archive_type == "diff" and expected_files is None else "OK"
 
     # 7. self-heal a missing sidecar ------------------------------------------
     if sidecar_missing:
         written, _ = write_sidecar_with_progress(report.archive)
         if not written:
-            report.problems.append(
-                "sha256 sidecar could not be written after successful "
-                "verification")
+            report.sha256_status = "FAILED"
+            report.problems.append("sha256 sidecar could not be written after successful verification")
             report.ok = False
             return report
         report.notes.append(
-            "sha256 sidecar was missing and has been regenerated after "
-            "successful verification")
+            "sha256 sidecar was missing and has been regenerated after successful verification"
+        )
 
     # 8. regenerate a mismatched sidecar only when explicitly accepted -------
     if sha_mismatch:
         if accept_new_hash:
             written, _ = write_sidecar_with_progress(
-                report.archive, digest=actual_digest, backup_existing=True)
+                report.archive, digest=actual_digest, backup_existing=True
+            )
             if not written:
                 report.problems.append(
-                    "sha256 sidecar could not be regenerated after successful "
-                    "verification")
+                    "sha256 sidecar could not be regenerated after successful verification"
+                )
                 report.ok = False
                 return report
+            report.sha256_status = "SKIPPED"
             report.notes.append(
-                "sha256 sidecar regenerated (archive passed structural checks; "
-                "new hash accepted)")
+                "sha256 sidecar regenerated (archive passed structural checks; new hash accepted)"
+            )
             # resolve the deferred mismatch problem recorded earlier
             report.problems = [
-                p for p in report.problems
-                if "sha256 mismatch: archive content differs from its sidecar"
-                not in p]
+                p
+                for p in report.problems
+                if "sha256 mismatch: archive content differs from its sidecar" not in p
+            ]
             report.ok = True
         else:
             if not any("sha256 mismatch" in p for p in report.problems):
-                report.problems.append(
-                    "sha256 mismatch: archive content differs from its sidecar")
+                report.problems.append("sha256 mismatch: archive content differs from its sidecar")
             report.ok = False
             return report
+    report.content_status = report.files_status
     return report
 
 
@@ -518,10 +574,10 @@ def _unlock_encrypted_manifest(
         return None, (
             "manifest is encrypted but no recipient private key was provided "
             "(the job's recipient_private.pem); the archive password cannot "
-            "be derived")
+            "be derived"
+        )
     try:
-        return resolve_archive_password(
-            manifest, recipient_private_pem, recipient_key_id), None
+        return resolve_archive_password(manifest, recipient_private_pem, recipient_key_id), None
     except ArchiveUnlockError as exc:
         return None, str(exc)
 
@@ -541,13 +597,12 @@ def _list_archive(
     t_list = time.monotonic()
     try:
         entries = rar_runner.list_entries(
-            runner, archive,
-            raw_sink=_wrap_raw_sink(raw_sink, f"rar lt {archive.name}"))
+            runner, archive, raw_sink=_wrap_raw_sink(raw_sink, f"rar lt {archive.name}")
+        )
     except RuntimeError as exc:
         print(f"  listing failed: {exc}", flush=True)
         return None
-    print(f"  listed {len(entries)} entries in {fmt_duration(time.monotonic() - t_list)}",
-          flush=True)
+    print(f"  listed {len(entries)} entries in {fmt_duration(time.monotonic() - t_list)}", flush=True)
     return entries
 
 
@@ -603,12 +658,12 @@ def _structural_check(
         return problems
 
     expected_config_sha = manifest.config_sha256
-    actual_config_sha = hashlib.sha256(
-        svc_bytes[".backup/config.yaml"]).hexdigest()
+    actual_config_sha = hashlib.sha256(svc_bytes[".backup/config.yaml"]).hexdigest()
     if expected_config_sha != actual_config_sha:
         problems.append(
             f"manifest config_sha256={expected_config_sha} does not match "
-            f"the embedded .backup/config.yaml (actual {actual_config_sha})")
+            f"the embedded .backup/config.yaml (actual {actual_config_sha})"
+        )
 
     files, folders, split_problems = split_entries(entries)
     problems.extend(split_problems)
@@ -625,7 +680,8 @@ def _structural_check(
         expected_folders = leaves(manifest.added_empty_dirs)
 
     problems += cross_check_entries(
-        files, folders,
+        files,
+        folders,
         expected_files or {},
         svc_bytes,
         expected_folders,
@@ -637,14 +693,15 @@ def _structural_check(
     claimed = manifest.counters.get("files")
     if isinstance(claimed, int) and claimed != stored_user_files:
         problems.append(
-            f"manifest counters.files={claimed} but the archive stores "
-            f"{stored_user_files} user files")
+            f"manifest counters.files={claimed} but the archive stores {stored_user_files} user files"
+        )
     return problems
 
 
 # ---------------------------------------------------------------------------
 # Repair flow
 # ---------------------------------------------------------------------------
+
 
 def _repair_leftovers(archive: Path, keep: Path | None = None) -> None:
     """Delete RAR repair artifacts we did not accept.
@@ -656,8 +713,7 @@ def _repair_leftovers(archive: Path, keep: Path | None = None) -> None:
     and even become the tip (``rebuilt...`` sorts after ``2026-...``), so
     they are removed eagerly on every repair path.
     """
-    for name in (f"fixed.{archive.name}", f"fixed.{archive.name}.rar",
-                 f"rebuilt.{archive.name}"):
+    for name in (f"fixed.{archive.name}", f"fixed.{archive.name}.rar", f"rebuilt.{archive.name}"):
         candidate = archive.parent / name
         if keep is not None and candidate == keep:
             continue
@@ -703,14 +759,13 @@ def repair_flow(
     except OSError as exc:
         return False, False, notes, [f"cannot assess free space for the repair: {exc}"]
     if free < size + size // 10:  # size * 1.1, integer math
-        return False, False, notes, [
-            "not enough free space next to the archive for the repaired copy"]
+        return False, False, notes, ["not enough free space next to the archive for the repaired copy"]
 
     print(f"repairing {archive.name} via the recovery record ...", flush=True)
     try:
         fixed = rar_runner.repair(
-            runner, archive, password=password,
-            raw_sink=_wrap_raw_sink(raw_sink, f"rar r {archive.name}"))
+            runner, archive, password=password, raw_sink=_wrap_raw_sink(raw_sink, f"rar r {archive.name}")
+        )
     except RuntimeError as exc:
         _repair_leftovers(archive)
         return False, False, notes, [f"repair failed: {exc}"]
@@ -724,13 +779,15 @@ def repair_flow(
         ok = False
     total_files, cum_bytes, total_bytes = _test_totals(fixed_entries or [])
     print(f"testing repaired copy {fixed.name} ...", flush=True)
-    tester = PercentProgress("rar t (repaired)", total_files,
-                             cum_bytes=cum_bytes, total_bytes=total_bytes)
+    tester = PercentProgress("rar t (repaired)", total_files, cum_bytes=cum_bytes, total_bytes=total_bytes)
     try:
         fixed_exit = rar_runner.test_archive(
-            runner, fixed, progress_callback=tester, password=password,
-            raw_sink=_wrap_raw_sink(
-                raw_sink, f"rar t (repaired) {fixed.name}"))
+            runner,
+            fixed,
+            progress_callback=tester,
+            password=password,
+            raw_sink=_wrap_raw_sink(raw_sink, f"rar t (repaired) {fixed.name}"),
+        )
     finally:
         tester.finish()
     if fixed_exit != 0:
@@ -749,9 +806,12 @@ def repair_flow(
         # any structural check.
         if manifest.encryption == ENCRYPTION_DATA:
             _, unlock_problem = _unlock_encrypted_manifest(
-                runner, fixed, manifest,
+                runner,
+                fixed,
+                manifest,
                 recipient_private_pem=recipient_private_pem,
-                recipient_key_id=recipient_key_id)
+                recipient_key_id=recipient_key_id,
+            )
             if unlock_problem is not None:
                 problems.append(unlock_problem)
                 ok = False
@@ -761,8 +821,7 @@ def repair_flow(
                 expectation = {e.fn: e.sz for e in snapshot.files if not e.skipped}
             elif expected_files is not None:
                 expectation = expected_files
-            problems += _structural_check(
-                runner, fixed, manifest, snapshot, expectation, fixed_entries)
+            problems += _structural_check(runner, fixed, manifest, snapshot, expectation, fixed_entries)
             if problems:
                 ok = False
 
@@ -788,6 +847,7 @@ def repair_flow(
 # Chain verification
 # ---------------------------------------------------------------------------
 
+
 def _apply_linkage_checks(
     report: VerifyReport,
     reports: list[VerifyReport],
@@ -802,12 +862,11 @@ def _apply_linkage_checks(
     if full_problem:
         report.problems.append(f"epoch has no resolvable full archive: {full_problem}")
     elif full_name is None:
-        report.notes.append(
-            "epoch has no full archive; base_full linkage was not checked")
+        report.notes.append("epoch has no full archive; base_full linkage was not checked")
     elif manifest.base_full != full_name:
         report.problems.append(
-            f"manifest.base_full={manifest.base_full!r} does not match "
-            f"the epoch full archive {full_name!r}")
+            f"manifest.base_full={manifest.base_full!r} does not match the epoch full archive {full_name!r}"
+        )
     prev_name = manifest.previous_filename
     prev = next((r for r in reports if r.archive.name == prev_name), None)
     if prev_name is None:
@@ -815,21 +874,253 @@ def _apply_linkage_checks(
     elif prev is None and chain.is_full_name(prev_name):
         report.notes.append(
             f"previous archive {prev_name} is missing (the epoch's full "
-            f"archive); linkage to it was not checked")
+            f"archive); linkage to it was not checked"
+        )
     elif prev is None or prev.manifest is None:
-        report.problems.append(
-            f"previous archive {prev_name!r} is missing or unreadable")
+        report.problems.append(f"previous archive {prev_name!r} is missing or unreadable")
     else:
         if manifest.previous_filename != prev.manifest.filename:
             report.problems.append(
                 f"manifest.previous_filename={manifest.previous_filename!r} "
                 f"does not match the actual previous archive name "
-                f"{prev.manifest.filename!r}")
+                f"{prev.manifest.filename!r}"
+            )
         if manifest.previous_manifest_id != prev.manifest.manifest_id:
             report.problems.append(
                 f"manifest.previous_manifest_id={manifest.previous_manifest_id!r} "
                 f"does not match {prev.manifest.filename!r} id "
-                f"{prev.manifest.manifest_id!r}")
+                f"{prev.manifest.manifest_id!r}"
+            )
+
+
+def _created_sort_key(value: str) -> tuple[datetime, int] | None:
+    """Strict UTC ordering key retaining all seven fractional digits."""
+    match = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,7}))?(Z|[+-]\d\d:\d\d)", value)
+    if match is None:
+        return None
+    try:
+        dt = datetime.fromisoformat(match.group(1) + match.group(3).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    fraction = (match.group(2) or "").ljust(7, "0")
+    utc = dt.astimezone(UTC).replace(microsecond=0)
+    return utc.replace(microsecond=int(fraction or "0") // 10), int(fraction or "0") % 10
+
+
+def _created_utc_label(value: str) -> str:
+    """Render a valid manifest timestamp in UTC without dropping 100 ns precision."""
+    key = _created_sort_key(value)
+    if key is None:
+        return f"{value} (invalid UTC)"
+    dt, last_tick = key
+    label = dt.strftime("%Y-%m-%dT%H:%M:%S")
+    ticks = dt.microsecond * 10 + last_tick
+    return f"{label}.{ticks:07d}Z" if ticks else f"{label}Z"
+
+
+def _analyze_main_chain(
+    reports: list[VerifyReport],
+    full_name: str | None,
+) -> ChainAnalysis:
+    """Validate manifest edges and select deterministic main/fork branches."""
+    by_name = {r.archive.name: r for r in reports}
+    valid: dict[str, list[VerifyReport]] = {}
+    gaps: list[tuple[str, str]] = []
+    fork_details: list[ForkDetail] = []
+    virtual_children: dict[tuple[str, str], list[VerifyReport]] = {}
+    for r in reports:
+        m = r.manifest
+        if m is None or m.archive_type != "diff":
+            continue
+        prev = by_name.get(m.previous_filename or "")
+        tolerated = (
+            prev is None
+            and full_name is None
+            and m.previous_filename is not None
+            and chain.is_full_name(m.previous_filename)
+        )
+        if tolerated:
+            r.missing_full = m.previous_filename
+            r.notes.append(
+                f"previous archive {m.previous_filename} is missing "
+                "(the epoch's full archive); linkage to it was not checked"
+            )
+            # Missing-full references are a virtual root. Both fields are
+            # part of the key: manifests claiming different full IDs do not
+            # silently compete in the same fork.
+            virtual_children.setdefault(
+                (m.previous_filename, m.previous_manifest_id or ""), []
+            ).append(r)
+            continue
+        reason = None
+        if prev is None or prev.manifest is None:
+            reason = f"previous archive {m.previous_filename!r} is missing or unreadable"
+        elif m.previous_filename == r.archive.name or m.previous_filename >= r.archive.name:
+            reason = "forward or self previous_filename link is invalid (GAP)"
+        elif m.previous_filename != prev.manifest.filename:
+            reason = "previous_filename does not match the referenced manifest filename (GAP)"
+        elif m.previous_manifest_id != prev.manifest.manifest_id:
+            reason = (
+                f"manifest.previous_manifest_id={m.previous_manifest_id!r} does not match "
+                f"{prev.manifest.filename!r} id {prev.manifest.manifest_id!r} (GAP)"
+            )
+        if reason:
+            r.chain_label = "GAP"
+            r.chain_status = "FAILED"
+            r.chain_problems.append(reason)
+            r.chain_reason = reason
+            gaps.append((r.archive.name, reason))
+        else:
+            valid.setdefault(prev.archive.name, []).append(r)
+    roots = sorted(
+        (r for r in reports if r.manifest and r.manifest.archive_type == "full"), key=lambda r: r.archive.name
+    )
+    main: set[str] = {roots[0].archive.name} if roots else set()
+    parent = roots[0].archive.name if roots else None
+    queue: list[tuple[str, bool]] = []
+    if parent:
+        queue.append((parent, True))
+    if parent is None and full_name is None:
+        # A single missing-full identity can seed a legacy chain. Conflicting
+        # missing-full identities are separate gaps, not competing epochs.
+        if len(virtual_children) == 1:
+            root, children = next(iter(virtual_children.items()))
+            virtual_name = f"{root[0]} [{root[1]}]"
+            queue.append((virtual_name, True))
+            valid[virtual_name] = children
+        elif len(virtual_children) > 1:
+            for (missing_name, missing_id), children in virtual_children.items():
+                reason = (
+                    f"conflicting missing-full reference {missing_name!r} "
+                    f"with manifest id {missing_id!r}"
+                )
+                for child in children:
+                    child.chain_label = "GAP"
+                    child.chain_status = "FAILED"
+                    child.chain_reason = reason
+                    child.chain_problems.append(reason)
+                    gaps.append((child.archive.name, reason))
+
+    visited: set[str] = set()
+    while queue:
+        parent, is_main_parent = queue.pop(0)
+        if parent in visited:
+            continue
+        visited.add(parent)
+        children = valid.get(parent, [])
+        if not children:
+            continue
+        keys = [_created_sort_key(c.manifest.created_utc) for c in children]
+        if any(key is None for key in keys):
+            for c in children:
+                c.chain_status = "FAILED"
+                reason = "invalid created_utc; fork winner cannot be selected"
+                c.chain_problems.append(reason)
+                c.chain_reason = reason
+            continue
+        winner = min(children, key=lambda c: (_created_sort_key(c.manifest.created_utc), c.archive.name))
+        rejected = [c for c in children if c is not winner]
+        descendants: dict[str, list[str]] = {}
+        for child in rejected:
+            found: set[str] = set()
+            pending = [child.archive.name]
+            while pending:
+                node = pending.pop()
+                for descendant in valid.get(node, []):
+                    if descendant.archive.name not in found:
+                        found.add(descendant.archive.name)
+                        pending.append(descendant.archive.name)
+            descendants[child.archive.name] = sorted(found)
+            for name in found:
+                descendant = by_name[name]
+                if descendant.chain_status == "unchecked":
+                    descendant.chain_label = "SIDE"
+                    descendant.chain_status = "FRAGMENT"
+                    descendant.chain_reason = (
+                        f"off-main descendant of rejected fork child {child.archive.name}"
+                    )
+            child.chain_status = "FORK"
+            child.chain_label = "FORK"
+            child.fork_parent = child.manifest.previous_filename
+            child.fork_winner = winner.archive.name
+            child.chain_reason = (
+                f"fork child of {parent} rejected; {winner.archive.name} selected "
+                f"({winner.manifest.created_utc} UTC)"
+            )
+            child.chain_problems.append(child.chain_reason)
+        if rejected:
+            fork_details.append(ForkDetail(
+                parent=parent, winner=winner.archive.name,
+                winner_utc=winner.manifest.created_utc,
+                rejected=[(c.archive.name, c.manifest.created_utc) for c in rejected],
+                descendants=descendants,
+            ))
+        if is_main_parent:
+            main.add(winner.archive.name)
+        else:
+            winner.chain_status = "FRAGMENT"
+            winner.chain_reason = "descendant of a rejected fork branch"
+        queue.append((winner.archive.name, is_main_parent))
+
+    # Descendants below broken links are disconnected even when their local
+    # parent->child manifest reference is internally valid.
+    for gap_name, gap_reason in gaps:
+        pending = [gap_name]
+        seen: set[str] = set()
+        while pending:
+            node = pending.pop()
+            for descendant in valid.get(node, []):
+                if descendant.archive.name in seen:
+                    continue
+                seen.add(descendant.archive.name)
+                if descendant.archive.name not in main and descendant.chain_status != "FORK":
+                    descendant.chain_status = "FRAGMENT"
+                    descendant.chain_reason = f"disconnected below GAP {gap_name}: {gap_reason}"
+                pending.append(descendant.archive.name)
+
+    for r in reports:
+        if r.manifest and r.manifest.archive_type == "diff":
+            r.off_main = r.archive.name not in main
+            if r.off_main and r.chain_status == "unchecked":
+                r.chain_status = "FRAGMENT"
+                r.chain_reason = "disconnected/off the selected main chain"
+                r.chain_problems.append(r.chain_reason)
+            elif r.chain_status == "unchecked":
+                r.chain_status = "OK"
+        if r.manifest is None:
+            r.chain_label = "UNREADABLE"
+        elif r.chain_label == "-":
+            if r.chain_status == "FRAGMENT":
+                r.chain_label = "FRAGMENT"
+            elif r.chain_status == "FAILED" or r.chain_problems:
+                r.chain_label = "FAILED"
+            else:
+                r.chain_label = "BASE" if r.manifest.archive_type == "full" else "MAIN"
+    return ChainAnalysis(
+        main=sorted(main),
+        gaps=sorted(set(gaps)),
+        forks=sorted(fork_details, key=lambda f: (f.parent, f.winner)),
+    )
+
+
+def _print_chain_analysis(analysis: ChainAnalysis) -> None:
+    """Print the linkage section before any snapshot or archive-content work."""
+    print("Main chain: " + (" -> ".join(analysis.main) if analysis.main else "(none)"))
+    for fork in analysis.forks:
+        print(
+            f"Fork at {fork.parent}: MAIN {fork.winner} "
+            f"created_utc={_created_utc_label(fork.winner_utc)}"
+        )
+        for rejected, rejected_utc in sorted(fork.rejected):
+            descendants = fork.descendants.get(rejected, [])
+            branch = ", ".join(descendants) if descendants else "(none)"
+            print(
+                f"  FORK rejected {rejected} "
+                f"created_utc={_created_utc_label(rejected_utc)}; "
+                f"winner={fork.winner}; off-main descendants: {branch}"
+            )
+    for gap_name, reason in analysis.gaps:
+        print(f"GAP {gap_name}: {reason}")
 
 
 def verify_chain(
@@ -843,147 +1134,131 @@ def verify_chain(
     check: str = "all",
     raw_sink: Callable[[str, object], None] | None = None,
 ) -> list[VerifyReport]:
-    """Verify every archive of the epoch (full first, then diffs by name)
-    and check the chain linkage of each diff onto its previous archive.
-
-    ``check`` selects the verification depth (see :func:`verify_archive`):
-    ``all`` (default) runs every check, ``rar`` skips the sha256 sidecar,
-    ``sha256`` hashes only (plus the chain linkage), and ``chain`` reads
-    manifests without keys and checks linkage only.
-
-    The encrypted-archive kwargs (see :func:`verify_archive`) are
-    threaded through to every per-archive verification; metadata
-    pre-loading stays lenient (an unreadable manifest is reported by its
-    own archive's verification, not by the pre-loading pass). When the
-    chain's archives are encrypted but the caller provided no private key,
-    the affected archives fail with problem texts naming exactly which
-    pieces of access are missing.
-
-    A full-less epoch (its ``*_full.rar`` deleted/moved away) still
-    verifies OK: the ``base_full`` linkage is skipped with a note and a
-    missing previous full archive is tolerated with a note. Missing
-    previous DIFF archives stay problems, as do multiple full archives.
-    """
+    """Analyze every manifest first, then snapshots and archive contents."""
     archives = chain.epoch_archives(epoch_dir)
     if not archives:
         raise EpochError(f"epoch {Path(epoch_dir).name} contains no archives")
-
     print(f"preparing chain verification ({len(archives)} archives) ...", flush=True)
 
-    if check == "chain":
-        # Linkage-only: manifests are read WITHOUT keys and no
-        # snapshots are loaded (no diff expectations are derived).
-        t_meta = time.monotonic()
-        manifests: dict[str, Manifest] = {}
-        manifest_errors: dict[str, str] = {}
-        for archive in archives:
-            try:
-                manifests[archive.name] = chain.load_manifest(runner, archive)
-            except EpochError as exc:
-                manifest_errors[archive.name] = str(exc)
-        print(f"  metadata loaded in {fmt_duration(time.monotonic() - t_meta)}",
-              flush=True)
-        resolved_full, full_problem = _resolve_epoch_full(epoch_dir)
-        full_name = resolved_full.name if resolved_full is not None else None
-        reports: list[VerifyReport] = []
-        for archive in archives:
-            report = VerifyReport(
-                archive=archive, ok=True, manifest=manifests.get(archive.name))
-            report.notes.append(_CHAIN_ONLY_NOTE)
-            if report.manifest is None:
-                report.problems.append(
-                    "manifest/files.json unreadable: "
-                    + manifest_errors.get(archive.name, "unknown error"))
-            _apply_linkage_checks(
-                report, reports, full_name=full_name, full_problem=full_problem)
-            report.ok = not report.problems
-            reports.append(report)
-        return reports
-
-    if check == "sha256":
-        # Hash-only per archive (plus the chain linkage): only manifests
-        # are pre-loaded; no snapshots, no diff expectations.
-        t_meta = time.monotonic()
-        manifests = {}
-        manifest_errors: dict[str, str] = {}
-        for archive in archives:
-            try:
-                manifests[archive.name] = chain.load_manifest(runner, archive)
-            except EpochError as exc:
-                manifest_errors[archive.name] = str(exc)
-        print(f"  metadata loaded in {fmt_duration(time.monotonic() - t_meta)}",
-              flush=True)
-        resolved_full, full_problem = _resolve_epoch_full(epoch_dir)
-        full_name = resolved_full.name if resolved_full is not None else None
-        reports = []
-        for archive in archives:
-            report = verify_archive(
-                runner, archive, fix=fix, accept_new_hash=accept_new_hash,
-                expected_files=None,
-                recipient_private_pem=recipient_private_pem,
-                recipient_key_id=recipient_key_id,
-                check=check, raw_sink=raw_sink)
-            if report.manifest is None:
-                report.manifest = manifests.get(archive.name)
-            if report.manifest is None:
-                report.problems.append(
-                    "manifest/files.json unreadable: "
-                    + manifest_errors.get(archive.name, "unknown error"))
-            _apply_linkage_checks(
-                report, reports, full_name=full_name, full_problem=full_problem)
-            report.ok = report.ok and not report.problems
-            reports.append(report)
-        return reports
-
+    # Phase 1: every manifest, strictly in archive-name order. Do not read a
+    # snapshot or start content verification until all linkage is analyzed.
+    manifests: dict[str, Manifest] = {}
+    errors: dict[str, str] = {}
     t_meta = time.monotonic()
-    # Pre-load manifests/snapshots to derive the exact per-diff expectations
-    # (what the diff SHOULD contain = compute_diff of the two embedded
-    # snapshots) and to have the previous archive's data for the linkage.
-    manifests = {}
-    snapshots: dict[str, Snapshot] = {}
     for archive in archives:
         try:
             manifests[archive.name] = chain.load_manifest(runner, archive)
-        except EpochError:
-            continue
-        try:
-            snapshots[archive.name] = chain.load_snapshot(runner, archive)
-        except EpochError:
-            pass
+        except EpochError as exc:
+            errors[archive.name] = str(exc)
     print(f"  metadata loaded in {fmt_duration(time.monotonic() - t_meta)}", flush=True)
-
-    expectations: dict[str, dict[str, int]] = {}
-    for archive in archives:
-        manifest = manifests.get(archive.name)
-        if manifest is None or manifest.archive_type != "diff":
-            continue
-        prev_name = manifest.previous_filename or ""
-        prev_manifest = manifests.get(prev_name)
-        prev_snapshot = snapshots.get(prev_name)
-        snapshot = snapshots.get(archive.name)
-        if (prev_manifest is None or prev_snapshot is None or snapshot is None
-                or manifest.previous_manifest_id != prev_manifest.manifest_id):
-            continue  # linkage problems are reported separately
-        added = diffing.compute_diff(prev_snapshot, snapshot).added
-        fmap = snapshot.file_map()
-        expectations[archive.name] = {
-            fn: fmap[fn].sz for fn in added if fn in fmap}
-
     resolved_full, full_problem = _resolve_epoch_full(epoch_dir)
     full_name = resolved_full.name if resolved_full is not None else None
 
-    reports = []
+    reports: list[VerifyReport] = []
     for archive in archives:
-        report = verify_archive(
-            runner, archive, fix=fix, accept_new_hash=accept_new_hash,
-            expected_files=expectations.get(archive.name),
-            recipient_private_pem=recipient_private_pem,
-            recipient_key_id=recipient_key_id,
-            check=check, raw_sink=raw_sink)
-        _apply_linkage_checks(
-            report, reports, full_name=full_name, full_problem=full_problem)
-        report.ok = report.ok and not report.problems
+        report = VerifyReport(
+            archive=archive, ok=True, manifest=manifests.get(archive.name))
+        if report.manifest is None:
+            report.problems.append(
+                "manifest/files.json unreadable: "
+                + errors.get(archive.name, "unknown error"))
+            report.chain_status = "FAILED"
+        if full_problem:
+            report.chain_problems.append(
+                f"epoch full archive is not uniquely resolvable: {full_problem}")
+        if report.manifest and report.manifest.archive_type == "diff":
+            if not full_problem and full_name is None:
+                report.notes.append(
+                    "epoch has no full archive; base_full linkage was not checked")
+            elif (not full_problem
+                  and report.manifest.base_full != full_name):
+                report.chain_problems.append(
+                    f"manifest.base_full={report.manifest.base_full!r} does not match "
+                    f"the epoch full archive {full_name!r}")
         reports.append(report)
+
+    # Phase 2: resolve references and emit linkage diagnostics before touching
+    # snapshots, listings, hashes, or rar t.
+    analysis = _analyze_main_chain(reports, full_name)
+    for report in reports:
+        if report.chain_status in ("unchecked", "OK") and report.chain_problems:
+            report.chain_status = "FAILED"
+        elif report.chain_status == "unchecked":
+            report.chain_status = "FAILED" if report.chain_problems else "OK"
+    _print_chain_analysis(analysis)
+    for report in reports:
+        for problem in report.chain_problems:
+            if "base_full" in problem or "uniquely resolvable" in problem:
+                print(f"Chain issue {report.archive.name}: {problem}")
+
+    # Linkage-only deliberately stops here; sha256 mode also avoids snapshots.
+    if check == "chain":
+        for report in reports:
+            report.notes.append(_CHAIN_ONLY_NOTE)
+            report.content_status = "NOT CHECKED"
+            report.problems.extend(p for p in report.chain_problems if p not in report.problems)
+            report.ok = not report.problems
+        return reports
+
+    # Phase 3: snapshots and exact diff expectations are only read/derived
+    # after chain analysis has completed.
+    snapshots: dict[str, Snapshot] = {}
+    if check not in ("sha256",):
+        for archive in archives:
+            if archive.name not in manifests:
+                continue
+            try:
+                snapshots[archive.name] = chain.load_snapshot(runner, archive)
+            except EpochError as exc:
+                errors[archive.name] = str(exc)
+
+    expectations: dict[str, dict[str, int]] = {}
+    if check not in ("chain", "sha256"):
+        for name, manifest in manifests.items():
+            if manifest.archive_type != "diff":
+                continue
+            prev_name = manifest.previous_filename or ""
+            previous = manifests.get(prev_name)
+            before, after = snapshots.get(prev_name), snapshots.get(name)
+            if (previous is not None and before is not None and after is not None
+                    and manifest.previous_filename == previous.filename
+                    and previous.filename < name
+                    and manifest.previous_manifest_id == previous.manifest_id):
+                added = diffing.compute_diff(before, after).added
+                fmap = after.file_map()
+                expectations[name] = {fn: fmap[fn].sz for fn in added if fn in fmap}
+
+    # Phase 4: expensive per-archive checks always visit every archive.
+    for report in reports:
+        checked = verify_archive(
+            runner, report.archive, fix=fix, accept_new_hash=accept_new_hash,
+            expected_files=expectations.get(report.archive.name),
+            recipient_private_pem=recipient_private_pem,
+            recipient_key_id=recipient_key_id, check=check, raw_sink=raw_sink)
+        report.sha256_status = checked.sha256_status
+        report.rar_status = checked.rar_status
+        report.files_status = checked.files_status
+        report.repaired = checked.repaired
+        report.notes.extend(checked.notes)
+        report.problems.extend(checked.problems)
+        report.content_problems = list(checked.problems)
+        report.manifest = report.manifest or checked.manifest
+        report.snapshot = report.snapshot or checked.snapshot
+        if checked.problems:
+            report.content_status = "FAILED"
+        elif check == "sha256":
+            report.content_status = "HASH ONLY"
+        elif (report.manifest is not None
+              and report.manifest.archive_type == "diff"
+              and report.archive.name not in expectations):
+            report.content_status = "PARTIAL"
+            report.notes.append(
+                "content check PARTIAL: exact diff file expectations unavailable "
+                "without a valid previous snapshot")
+        else:
+            report.content_status = "OK"
+        report.problems.extend(p for p in report.chain_problems if p not in report.problems)
+        report.ok = not report.problems
     return reports
 
 
@@ -999,6 +1274,8 @@ def _print_report(report: VerifyReport) -> None:
     """Human-readable one-archive output used by cmd_verify."""
     status = "OK" if report.ok else "FAILED"
     print(f"{status} {report.archive.name}")
+    if report.chain_status != "unchecked" or report.content_status != "unchecked":
+        print(f"  chain: {report.chain_status}; file-check: {report.content_status}")
     stream = sys.stdout
     for note in report.notes:
         print(f"note: {note}", file=stream)

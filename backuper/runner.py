@@ -1417,25 +1417,28 @@ def cmd_verify(
                 lock.release()
 
             _print_manifest_encryption_status(reports)
-            print_reports(reports)
-            failed = sum(1 for r in reports if not r.ok)
-            if failed:
-                print(f"{failed} of {len(reports)} archive(s) failed verification",
-                      file=sys.stderr)
-                exit_code = 3
+            # The legacy per-archive printer labels every non-failure "OK",
+            # even when an exact diff check was impossible.
+            if all(r.ok and not _verify_partial(r) and hasattr(r, "chain_status") for r in reports):
+                print_reports(reports)
             else:
-                if mode == "sha256":
-                    print(f"{len(reports)} archive(s) sha256 OK "
-                          f"(content and manifest were not verified)")
-                elif mode == "rar":
-                    print(f"{len(reports)} archive(s) verified OK "
-                          f"(rar t + structure; sha256 not checked)")
-                elif mode == "chain":
-                    print(f"chain linkage OK for {len(reports)} archive(s) "
-                          f"(content not checked)")
-                else:
-                    print(f"{len(reports)} archive(s) verified OK")
-                exit_code = 0
+                # Preserve the single-tip CLI's integrity verdict, scoped to
+                # the two completed checks, never to the exact file list.
+                if not chain_mode and reports[0].ok:
+                    tip_report = reports[0]
+                    if (getattr(tip_report, "files_status", None) == "PARTIAL"
+                            and getattr(tip_report, "sha256_status", None) == "OK"
+                            and getattr(tip_report, "rar_status", None) == "OK"):
+                        print("Files PARTIAL (use --chain for exact comparison); "
+                              f"SHA256 + RAR only: 1 archive(s) verified OK {tip_report.archive.name}")
+                notes = dict.fromkeys(note for r in reports for note in getattr(r, "notes", ()))
+                for note in notes:
+                    print(f"note: {note}")
+                for report in reports:
+                    for problem in getattr(report, "problems", ()):
+                        print(f"{report.archive.name}: error: {problem}", file=sys.stderr)
+            exit_code = 3 if any(not r.ok for r in reports) else 0
+            _print_verify_summary(reports, epoch=epoch_dir.name, chain_mode=chain_mode, mode=mode)
             return exit_code
         except BackuperError as exc:
             exit_code = exc.exit_code
@@ -1455,6 +1458,108 @@ def cmd_verify(
                 except Exception:  # noqa: BLE001 — logging must never break the run
                     pass
             raise
+
+
+def _verify_partial(report) -> bool:
+    return bool(getattr(report, "missing_full", None)) or any(
+        getattr(report, field, None) == "PARTIAL"
+        for field in ("content_status", "sha256_status", "rar_status", "files_status")
+    )
+
+
+def _print_verify_summary(reports, *, epoch: str, chain_mode: bool, mode: str) -> None:
+    """Render the final report to both the terminal and the active run-log tee."""
+    header = ("#", "Archive", "Chain", "SHA256", "RAR", "Files")
+    reports = sorted(reports, key=lambda r: r.archive.name)
+    present_names = {r.archive.name for r in reports}
+    missing_names = set()
+    if chain_mode:
+        for report in reports:
+            manifest = getattr(report, "manifest", None)
+            if manifest is None:
+                continue
+            for name in (
+                getattr(manifest, "previous_filename", None),
+                getattr(manifest, "base_full", None),
+            ):
+                if name and name not in present_names:
+                    missing_names.add(name)
+    missing_names.difference_update(present_names)
+    rows = []
+    main = []
+    forks: dict[tuple[str, str], list[str]] = {}
+    missing = set()
+    diagnostics = []
+    gaps = failed = partial = 0
+    entries = [(r.archive.name, r) for r in reports]
+    entries.extend((name, None) for name in missing_names)
+    entries.sort(key=lambda entry: entry[0])
+    for index, (name, report) in enumerate(entries, 1):
+        if report is None:
+            rows.append((str(index), name, "MISSING", "-", "-", "-"))
+            continue
+        label = getattr(report, "chain_label", "-") if chain_mode else "-"
+        rows.append((str(index), name, label, getattr(report, "sha256_status", "-"),
+                     getattr(report, "rar_status", "-"), getattr(report, "files_status", "-")))
+        if not report.ok:
+            failed += 1
+        elif _verify_partial(report):
+            partial += 1
+        if full := getattr(report, "missing_full", None):
+            missing.add(full)
+        if label in ("BASE", "MAIN"):
+            main.append(f"#{index}")
+        elif label == "GAP":
+            gaps += 1
+
+        reason = getattr(report, "chain_reason", None)
+        parent = getattr(report, "fork_parent", None)
+        winner = getattr(report, "fork_winner", None)
+        grouped = label == "FORK" and parent and winner
+        if grouped:
+            forks.setdefault((parent, winner), []).append(name)
+        problems = dict.fromkeys([reason, *getattr(report, "problems", ())])
+        for problem in problems:
+            if problem and not (grouped and problem == reason):
+                diagnostics.append(f"#{index}: {problem}")
+
+    print("\n=== Verify summary ===")
+    print(f"Epoch: {epoch}    Mode: {'chain' if chain_mode else 'single'} ({mode})\n")
+    widths = [max(map(len, column)) for column in zip(header, *rows, strict=True)]
+    rule = "+" + "+".join("-" * (width + 2) for width in widths) + "+"
+    print(rule)
+    for row in [header, *rows]:
+        cells = [cell.ljust(width) for cell, width in zip(row, widths, strict=True)]
+        cells[0] = row[0].rjust(widths[0])
+        print("| " + " | ".join(cells) + " |")
+        if row is header:
+            print(rule)
+    print(rule)
+    print()
+    if chain_mode:
+        print("Main chain: " + (" -> ".join(main) or "(none)"))
+    for full in sorted(missing):
+        print(f"Warning: missing full archive {full} (required for restore)")
+    for (parent, winner), rejected in forks.items():
+        print(f"Fork at {parent}: winner {winner}; rejected {', '.join(rejected)}")
+    for diagnostic in diagnostics:
+        print(diagnostic)
+
+    total = len(rows)
+    passed = len(reports) - failed
+    counts = f"Archives: {total}; passed: {passed}; missing: {len(missing_names)}; failed: {failed}"
+    if chain_mode:
+        counts += f"; forks: {len(forks)}; gaps: {gaps}"
+    print(counts)
+    result = "FAILED" if failed else "PARTIAL" if partial else "OK"
+    if result == "OK":
+        print({
+            "all": f"{total} archive(s) verified OK",
+            "sha256": f"{total} archive(s) sha256 OK (content and manifest were not verified)",
+            "rar": f"{total} archive(s) verified OK (rar t + structure; sha256 not checked)",
+            "chain": f"chain linkage OK for {total} archive(s) (content not checked)",
+        }[mode])
+    print(f"Result: {result}")
 
 
 # ---------------------------------------------------------------------------
