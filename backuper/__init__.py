@@ -3,4 +3,4 @@
 Full/diff backup chains driven by self-describing RAR archives.
 """
 
-__version__ = "0.0.9"
+__version__ = "0.0.10"
