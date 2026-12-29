@@ -76,7 +76,7 @@ def test_init_defaults_to_7z_without_rar(tmp_path, seven):
     assert _extract(seven, full, "data.bin") == b"first"
     (src / "data.bin").write_bytes(b"second")
     assert run_cli(["diff", job, *options]) == 0
-    assert run_cli(["verify", job, "--chain", *options]) == 0
+    assert run_cli(["verify", job, "--archiver-test", "yes", *options]) == 0
 
 
 def test_explicit_missing_7z_does_not_fall_back(job7, capsys):
@@ -143,7 +143,7 @@ def test_full_diff_list_and_dry_run(job7, seven, capsys):
     out = capsys.readouterr().out
     assert full.name in out and diff.name in out and "linked" in out
     assert "UNREADABLE" not in out
-    assert run_cli(["verify", job, "--chain"]) == 0
+    assert run_cli(["verify", job, "--archiver-test", "yes"]) == 0
     assert run_cli(["diff", job]) == 6
 
 
@@ -166,7 +166,7 @@ def test_empty_dir_only_then_deletes_only(job7, seven):
     assert files == DIFF_META and "empty" not in folders
     assert _extract(seven, last, ".backup/delete_files.txt").splitlines() == [b"gone"]
     assert _extract(seven, last, ".backup/delete_dirs.txt").splitlines() == [b"empty"]
-    assert run_cli(["verify", job, "--chain"]) == 0
+    assert run_cli(["verify", job, "--archiver-test", "yes"]) == 0
 
 
 def test_verify_hash_archive_and_refuse_repair(job7):
@@ -178,14 +178,14 @@ def test_verify_hash_archive_and_refuse_repair(job7):
     sidecar = full.with_name(full.name + ".sha256")
     digest = hashlib.sha256(full.read_bytes()).hexdigest()
     assert sidecar.read_text(encoding="utf-8") == f"{digest} *{full.name}\n"
-    assert run_cli(["verify", job, "--check", "sha256"]) == 0
+    assert run_cli(["verify", job, "--scope", "last"]) == 0
     sidecar.write_text(f"{'0' * 64} *{full.name}\n", encoding="utf-8")
-    assert run_cli(["verify", job, "--check", "sha256"]) == 3
-    assert run_cli(["verify", job, "--check", "archive"]) == 0
+    assert run_cli(["verify", job, "--scope", "last"]) == 3
+    assert run_cli(["verify", job, "--scope", "last", "--hash", "no", "--archiver-test", "yes"]) == 0
     full.write_bytes(full.read_bytes()[:20])
-    assert run_cli(["verify", job, "--check", "archive"]) == 3
+    assert run_cli(["verify", job, "--scope", "last", "--hash", "no", "--archiver-test", "yes"]) == 3
     before = _epoch_state(epoch)
-    assert run_cli(["verify", job, "--fix"]) == 5
+    assert run_cli(["verify", job, "--scope", "last", "--archiver-test", "yes", "--fix"]) == 5
     assert _epoch_state(epoch) == before
 
 
@@ -213,9 +213,9 @@ def test_encrypted_full_and_diff_open_metadata_password_and_logs(job7, seven, ca
         passwords.append(crypto.password_for_archive(dek).decode("ascii"))
 
     assert passwords[0] != passwords[1]
-    assert run_cli(["verify", job, "--chain"]) == 3
+    assert run_cli(["verify", job, "--archiver-test", "yes"]) == 3
     (job / "recipient_private.pem").write_bytes(private)
-    assert run_cli(["verify", job, "--chain"]) == 0
+    assert run_cli(["verify", job, "--archiver-test", "yes"]) == 0
     captured = capsys.readouterr()
     diagnostics = captured.out + captured.err
     archives = chain.epoch_archives(chain.latest_epoch(job))
@@ -264,7 +264,7 @@ def test_format_switch_requires_new_full_in_both_directions(job7, rar, monkeypat
         assert current != previous
         assert chain.epoch_full(current).suffix == f".{fmt}"
         assert _epoch_state(previous) == before
-        assert run_cli(["verify", job, "--epoch", previous.name, "--chain"]) == 0
+        assert run_cli(["verify", job, "--epoch", previous.name, "--archiver-test", "yes"]) == 0
     capsys.readouterr()
     assert run_cli(["list", job]) == 0
     out = capsys.readouterr().out

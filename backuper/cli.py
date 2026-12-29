@@ -7,9 +7,10 @@ Commands are flat sub-commands of a single entry point::
     python -m backuper full    [<dir>] [--rar PATH] [--7z PATH]
     python -m backuper diff    [<dir>] [--epoch NAME] [--rar PATH] [--7z PATH]
                                [--allow-shared-files | --no-allow-shared-files]
-    python -m backuper verify  [<dir>] [--epoch NAME] [--chain] [--fix] [--accept-new-hash]
-                              [--rar PATH] [--7z PATH] [--check {sha256,archive,rar,chain}]
-                              [--recipient-private-key PATH]
+    python -m backuper verify  [<dir>] [--epoch NAME] [--scope chain|last]
+                              [--hash yes|no] [--archiver-test yes|no]
+                              [--fix] [--accept-new-hash]
+                              [--recipient-private-key PATH] [--rar PATH] [--7z PATH]
     python -m backuper list    [<dir>] [--rar PATH] [--7z PATH]
     python -m backuper password <archive> [--keys-dir PATH] [--rar PATH] [--7z PATH]
                                 [--recipient-private-key PATH]
@@ -130,21 +131,25 @@ def build_parser() -> argparse.ArgumentParser:
     _add_job_args(verify)
     verify.add_argument("--epoch", metavar="NAME", default=None,
                         help="epoch to verify, YYYY-MM-DD (default: the latest)")
-    verify.add_argument("--chain", action="store_true",
-                        help="verify every archive of the epoch incl. chain linkage")
+    verify.add_argument("--scope", choices=("chain", "last"), default="chain",
+                        help="chain = every archive of the epoch plus manifest "
+                             "linkage; last = only the latest archive "
+                             "(default: chain)")
+    verify.add_argument("--hash", choices=("yes", "no"), default="yes",
+                        help="verify the .sha256 sidecar (default: yes)")
+    verify.add_argument("--archiver-test", dest="archiver_test",
+                        choices=("yes", "no"), default="no",
+                        help="unlock, list and integrity-test archives, check "
+                             "structure and allow repair (default: no)")
     verify.add_argument("--fix", action="store_true",
-                        help="repair damaged archives via the recovery record (RAR only)")
+                        help="repair damaged archives via the recovery record "
+                             "(RAR only; requires --archiver-test yes)")
     verify.add_argument("--accept-new-hash", action="store_true",
                         help="accept a changed archive hash and regenerate its "
-                             "sha256 sidecar (with .bak backup); with the default "
-                             "mode only after all structural checks pass, with "
-                             "--check sha256 unconditionally")
-    verify.add_argument("--check", choices=("sha256", "archive", "rar", "chain"),
-                        help="sha256 = hash only (no archiver required), "
-                             "archive = archive test + structure without sha256 "
-                             "(rar is a legacy alias), chain = linkage only "
-                             "(implies --chain); default = sha256 + listing + "
-                             "archive test + structure")
+                             "sha256 sidecar (with .bak backup); with "
+                             "--archiver-test yes only after all structural checks "
+                             "pass, with --archiver-test no unconditionally "
+                             "(requires --hash yes)")
     verify.add_argument("--recipient-private-key", metavar="PATH", default=None,
                         help="path to recipient_private.pem")
     lst = sub.add_parser("list", help="list epochs and their archives")
@@ -325,10 +330,13 @@ def _run_command(args: argparse.Namespace) -> int:
         if args.command == "verify":
             from backuper import runner  # noqa: PLC0415
             return runner.cmd_verify(
-                args.dir, args.epoch, chain_mode=args.chain, fix=args.fix,
-                accept_new_hash=args.accept_new_hash, rar_path=args.rar,
+                args.dir, args.epoch, scope=args.scope,
+                check_hash=args.hash == "yes",
+                check_archiver=args.archiver_test == "yes",
+                fix=args.fix, accept_new_hash=args.accept_new_hash,
+                rar_path=args.rar,
                 recipient_private_key_path=args.recipient_private_key,
-                check=args.check, **paths)
+                **paths)
         if args.command == "list":
             from backuper import runner  # noqa: PLC0415
             return runner.cmd_list(args.dir, rar_path=args.rar, **paths)

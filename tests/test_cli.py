@@ -63,12 +63,25 @@ def test_archiver_paths_forwarded(monkeypatch, command, rar):
         assert run.call_args.kwargs["rar_path"] == rar
 
 
-@pytest.mark.parametrize("check", ["archive", "rar"])
-def test_verify_passes_archive_check_to_runner(monkeypatch, check):
+@pytest.mark.parametrize(
+    ("extra", "expected"),
+    [
+        ([], {"scope": "chain", "check_hash": True, "check_archiver": False}),
+        (["--scope", "last", "--archiver-test", "yes"],
+         {"scope": "last", "check_hash": True, "check_archiver": True}),
+        (["--scope", "last", "--hash", "no", "--archiver-test", "yes"],
+         {"scope": "last", "check_hash": False, "check_archiver": True}),
+        (["--hash", "no", "--archiver-test", "no"],
+         {"scope": "chain", "check_hash": False, "check_archiver": False}),
+    ],
+)
+def test_verify_passes_mode_flags_to_runner(monkeypatch, extra, expected):
     run = Mock(return_value=0)
     monkeypatch.setattr("backuper.runner.cmd_verify", run)
-    assert conftest.run_cli(["verify", "--check", check]) == 0
-    assert run.call_args.kwargs["check"] == check
+    assert conftest.run_cli(["verify", *extra]) == 0
+    assert run.call_args.args[:2] == (".", None)
+    for key, value in expected.items():
+        assert run.call_args.kwargs[key] == value
     assert "seven_zip_path" not in run.call_args.kwargs
 
 

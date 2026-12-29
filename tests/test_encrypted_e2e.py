@@ -128,7 +128,7 @@ def test_encrypted_full_and_diff_e2e(job, capsys):
     assert rar_runner.test_archive(job.rar, diff, password=diff_password) == 0
 
     # the whole epoch verifies with the key sitting next to config.yaml
-    assert runner.cmd_verify(job.dir, None, chain_mode=True, fix=False,
+    assert runner.cmd_verify(job.dir, None, scope="chain", check_hash=True, check_archiver=True, fix=False,
                              rar_path=None) == 0
 
     # no password / private key material leaked into ANY captured output
@@ -203,7 +203,7 @@ def test_create_needs_only_the_public_key(job, capsys):
     _assert_open_metadata(job, job.tip(), rec_id=rec_id)
 
     # verify cannot unlock without the key: per-archive failure, exit 3
-    assert runner.cmd_verify(job.dir, None, chain_mode=True, fix=False,
+    assert runner.cmd_verify(job.dir, None, scope="chain", check_hash=True, check_archiver=True, fix=False,
                              rar_path=None) == 3
     err = capsys.readouterr().err.lower()
     assert RECIPIENT_HINT in err
@@ -229,7 +229,7 @@ def test_legacy_signing_files_are_ignored(job, capsys):
     _assert_open_metadata(job, job.full_archive(), rec_id=rec_id)
     (job.src / "some_file").write_bytes(b"changed")
     assert runner.cmd_diff(job.dir, None, None, progress=False) == 0
-    assert runner.cmd_verify(job.dir, None, chain_mode=True, fix=False,
+    assert runner.cmd_verify(job.dir, None, scope="chain", check_hash=True, check_archiver=True, fix=False,
                              rar_path=None) == 0
 
     # untouched, and nothing mentioned them

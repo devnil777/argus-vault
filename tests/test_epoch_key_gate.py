@@ -174,4 +174,4 @@ def test_new_full_epoch_after_key_change(job, monkeypatch, capsys):
     (job.src / "a.txt").write_bytes(b"another change")
     assert conftest.run_cli(["diff", job.dir]) == 0
     assert len(chain.epoch_archives(second)) == 2
-    assert conftest.run_cli(["verify", job.dir, "--chain"]) == 0
+    assert conftest.run_cli(["verify", job.dir, "--archiver-test", "yes"]) == 0

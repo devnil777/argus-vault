@@ -92,7 +92,7 @@ def test_tip_selection_with_multiple_diffs(job):
     assert man.previous_filename == archives[1].name
     assert man.previous_manifest_id == job.manifest_of(archives[1]).manifest_id
     assert man.base_full == archives[0].name
-    assert run_cli(["verify", job.dir, "--chain"]) == 0
+    assert run_cli(["verify", job.dir, "--archiver-test", "yes"]) == 0
 
 
 def test_diff_continues_without_the_epoch_full_archive(job, capsys):
@@ -122,7 +122,7 @@ def test_diff_continues_without_the_epoch_full_archive(job, capsys):
     assert man.previous_filename == first_diff.name
     assert man.base_full == full_name       # inherited: still names the deleted full
 
-    assert run_cli(["verify", job.dir, "--chain"]) == 0
+    assert run_cli(["verify", job.dir, "--archiver-test", "yes"]) == 0
     out = capsys.readouterr().out
     assert "no full archive" in out
 

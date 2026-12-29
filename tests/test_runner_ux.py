@@ -194,7 +194,8 @@ def test_verify_reports_each_manifest_and_checks_keys_only_next_to_config(
     monkeypatch.setattr(runner, "JobLock", _Lock)
 
     assert runner.cmd_verify(
-        job_dir, None, chain_mode=True, fix=False, rar_path=None) == 0
+        job_dir, None, scope="chain", check_archiver=True,
+        fix=False, rar_path=None) == 0
     captured = capsys.readouterr()
     assert "encryption: full.rar: ON" in captured.out
     assert "encryption: diff.rar:" not in captured.out
@@ -205,5 +206,6 @@ def test_verify_reports_each_manifest_and_checks_keys_only_next_to_config(
     # legacy signing key files are inert: no warning, no mention anywhere
     (job_dir / "signing_private.pem").write_bytes(b"presence only")
     assert runner.cmd_verify(
-        job_dir, None, chain_mode=True, fix=False, rar_path=None) == 0
+        job_dir, None, scope="chain", check_archiver=True,
+        fix=False, rar_path=None) == 0
     assert "signing" not in capsys.readouterr().err.lower()

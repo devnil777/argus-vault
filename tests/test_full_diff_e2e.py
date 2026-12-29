@@ -156,7 +156,7 @@ def test_deletes_only_diff(job, capsys):
     files, _folders = stored_files(job, diff)
     assert set(files) == SVC_DIFF                          # zero user files
     assert member_text(job, diff, ".backup/delete_files.txt").splitlines() == ["a.txt"]
-    assert run_cli(["verify", job.dir, "--chain"]) == 0
+    assert run_cli(["verify", job.dir, "--archiver-test", "yes"]) == 0
     out = capsys.readouterr().out
     assert "preparing chain verification (" in out
     assert "metadata loaded in" in out
@@ -202,7 +202,7 @@ def test_long_path_survives_full_diff_verify(job):
     files, _folders = stored_files(job, diff)
     assert rel in files
 
-    assert run_cli(["verify", job.dir, "--chain"]) == 0
+    assert run_cli(["verify", job.dir, "--archiver-test", "yes"]) == 0
 
 
 def test_relative_job_dir_full_and_diff(tmp_path, monkeypatch):
@@ -227,7 +227,7 @@ def test_relative_job_dir_full_and_diff(tmp_path, monkeypatch):
     (src / "b.txt").write_text("more", encoding="utf-8")
     assert run_cli(["diff", "test"]) == 0
     assert list(epoch.glob("*_diff.rar"))
-    assert run_cli(["verify", "test", "--chain"]) == 0
+    assert run_cli(["verify", "test", "--archiver-test", "yes"]) == 0
 
 
 def test_diff_lock_held_maps_to_exit4(job):
@@ -283,7 +283,7 @@ def test_empty_dir_with_excluded_contents_is_not_recursed(job):
     # the dir itself is stored as an (empty) folder
     assert "emptyish" in folders
     # cross-check / verify must pass
-    assert run_cli(["verify", job.dir, "--chain"]) == 0
+    assert run_cli(["verify", job.dir, "--archiver-test", "yes"]) == 0
 
 
 def test_empty_dir_with_junction_is_not_recursed(job):
@@ -312,7 +312,7 @@ def test_empty_dir_with_junction_is_not_recursed(job):
     assert "emptyish_junction/link/secret.txt" not in files
     assert "emptyish_junction/link" not in files
     assert "emptyish_junction" in folders
-    assert run_cli(["verify", job.dir, "--chain"]) == 0
+    assert run_cli(["verify", job.dir, "--archiver-test", "yes"]) == 0
 
 
 def test_diff_new_locked_file_is_skipped_not_archived(job):
@@ -335,7 +335,7 @@ def test_diff_new_locked_file_is_skipped_not_archived(job):
     snap = job.snapshot_of(diff)
     fmap = snap.file_map()
     assert fmap["newlocked.pst"].skipped is True
-    assert run_cli(["verify", job.dir, "--chain"]) == 0
+    assert run_cli(["verify", job.dir, "--archiver-test", "yes"]) == 0
 
 # ---------------------------------------------------------------------------
 # allow_shared_files / RAR-compatible sharing probe
@@ -371,7 +371,7 @@ def test_diff_old_mode_detects_writer_held_pst(job):
     assert "vault.pst" not in files and "a.txt" in files
     snap = job.snapshot_of(diff)
     assert snap.file_map()["vault.pst"].skipped is True
-    assert run_cli(["verify", job.dir, "--chain"]) == 0
+    assert run_cli(["verify", job.dir, "--archiver-test", "yes"]) == 0
 
 
 def test_diff_allow_shared_files_skips_unlisted_locked_file(job):
@@ -398,7 +398,7 @@ def test_diff_allow_shared_files_skips_unlisted_locked_file(job):
 
     log = Path(str(diff) + ".log")
     assert "shared: blob.bin" in log.read_text(encoding="utf-8")
-    assert run_cli(["verify", job.dir, "--chain"]) == 0
+    assert run_cli(["verify", job.dir, "--archiver-test", "yes"]) == 0
 
 
 def test_diff_without_allow_shared_files_still_fails(job):

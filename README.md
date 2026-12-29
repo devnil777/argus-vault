@@ -52,8 +52,8 @@ backuper full  D:\Backups\Docs                             # полная коп
 backuper diff  D:\Backups\Docs                             # инкрементальная копия
 backuper diff  D:\Backups\Docs --allow-shared-files        # пропускать занятые файлы, не падать
 backuper list  D:\Backups\Docs                             # список эпох и архивов
-backuper verify D:\Backups\Docs --chain                    # проверка всей цепочки
-backuper verify D:\Backups\Docs --check sha256             # быстрая проверка только хэша
+backuper verify D:\Backups\Docs                            # по умолчанию: цепочка + SHA-256
+backuper verify D:\Backups\Docs --archiver-test yes        # полная проверка, включая 7z t / rar t
 ```
 
 С шифрованием:
@@ -155,19 +155,26 @@ rar x 2026-11-09_092000_diff.rar D:\Diff1\
 
 ## Проверка и диагностика
 
-- `backuper verify <job> [--chain] [--fix] [--accept-new-hash] [--check {sha256|archive|chain}]` проверяет последний архив эпохи или всю цепочку.
-- Без `--check` проверяются SHA-256, листинг, целостность (`7z t` или `rar t`) и структура архива.
-- `--check sha256` — только хэш по `.sha256`, без архиватора и ключей шифрования. Создаёт отсутствующий файл хэша и учитывает `--accept-new-hash`.
-- `--check archive` (старое имя `--check rar`) — тест архиватором, листинг и структурные проверки без сверки SHA-256.
-- `--fix` — только для RAR: попытка ремонта через Recovery Record. После успешного ремонта `.sha256` перезаписывается.
-- `--check chain` — только связность цепочки (`previous_manifest_id`, `previous_filename`, `base_full`) по всей эпохе, без хэшей и теста архиватором. Отсутствие full-архива допускается с примечанием.
-- `--chain` расширяет охват на все архивы и добавляет проверку связности. Даже с `--check sha256` для чтения манифестов нужен архиватор.
-- Несовместимые сочетания — exit 5: `--fix` с `sha256`/`chain`; `--accept-new-hash` с `archive` (`rar`)/`chain`.
+```
+backuper verify D:\Backups\Docs                                                    # по умолчанию: chain + hashes
+backuper verify D:\Backups\Docs --archiver-test yes                                # полная проверка, включая 7z t / rar t
+backuper verify D:\Backups\Docs --scope last --hash no --archiver-test yes         # только последний архив, тест архиватором
+backuper verify D:\Backups\Docs --scope chain --hash no --archiver-test no         # только связность цепочки
+```
+
+- `backuper verify [<job>] [--epoch NAME] [--scope chain|last] [--hash yes|no] [--archiver-test yes|no] [--fix] [--accept-new-hash] [--recipient-private-key PATH] [--rar PATH] [--7z PATH]`.
+- По умолчанию: `--scope chain --hash yes --archiver-test no` — читает манифесты и проверяет связность цепочки по всем архивам эпохи (`previous_manifest_id`, `previous_filename`, `base_full`), а также сверяет `.sha256` каждого архива. Тест архиватором не выполняется (нет `7z t`/`rar t`, листинга и структурных проверок), приватные ключи не нужны. Для чтения манифестов всё равно нужен архиватор.
+- `--scope chain` (по умолчанию) — все архивы эпохи и анализ связности; `--scope last` — только последний архив, без анализа связности.
+- `--hash yes` (по умолчанию) — сверка `.sha256` и создание отсутствующих сайдкаров; `--hash no` — сверка пропускается.
+- `--accept-new-hash` требует `--hash yes`: без `--archiver-test yes` изменённый сайдкар перезаписывается безусловно (старое поведение); с `--archiver-test yes` — только после успешного теста архива и структурных проверок.
+- `--archiver-test yes` — чтение манифеста/снимка, листинг, тест целостности (`7z t`/`rar t`), структурные проверки и ремонт с `--fix`; по умолчанию `no`. Для зашифрованных архивов нужен приватный ключ получателя (`--recipient-private-key` или `recipient_private.pem` рядом с `config.yaml`): без ключа архив получает `FAILED`.
+- `--fix` — только для RAR и только с `--archiver-test yes`: ремонт через Recovery Record; после успешного ремонта `.sha256` обновляется.
+- Несовместимые сочетания — exit 5: `--fix` без `--archiver-test yes`; `--accept-new-hash` с `--hash no`; `--scope last --hash no --archiver-test no` (нечего проверять). Режим «только связность» допустим лишь в `--scope chain`: `--scope chain --hash no --archiver-test no`.
+- `--recipient-private-key` необязателен: без флага `verify` сам берёт `recipient_private.pem` рядом с `config.yaml`, если конфиг job включает шифрование (актуально при `--archiver-test yes`).
 - Каждый прогон `verify` пишет отдельный лог `<эпоха>/<YYYY-MM-DD_HHMMSS>_verify.log`: заголовок, вывод консоли и архиватора, итог с кодом возврата и длительностью. Файлы не перезаписываются и не ротируются; при недоступности каталога эпохи лог пишется в каталог job, сбой записи лога — только предупреждение.
-- `verify --chain` выводит итоговую таблицу в консоль и лог. В столбце `Chain`: `BASE` — full-архив, `MAIN` — основная ветка, `FORK` — начало боковой ветки, `SIDE` — её продолжение, `GAP` — разрыв, `FRAGMENT` — фрагмент после разрыва, `UNREADABLE` — манифест не удалось прочитать, `MISSING` — отсутствующий архив, указанный манифестом. При развилке основной становится ветка с самым ранним `created_utc` (при равенстве — по имени).
-- Итоговые счётчики показывают `Archives` (включая отсутствующие), `passed` (найденные архивы без ошибок, в том числе с неполной проверкой), `missing` и `failed`. Неполная проверка также отражается в `Result: PARTIAL`.
-- Отсутствие full-архива само по себе не считается ошибкой: `verify --chain` выводит примечание и пропускает проверку `base_full`. `PARTIAL` в столбце `Files` означает неполную сверку содержимого, например когда для проверки diff нет предыдущего снимка.
-- `--recipient-private-key` необязателен: без флага `verify` сам берёт `recipient_private.pem` рядом с `config.yaml`, если конфиг job включает шифрование.
+- `verify` выводит итоговую таблицу в консоль и лог; в сводке строка `Scope: chain|last (hash=yes|no, archiver-test=yes|no)`. В столбце `Chain`: `BASE` — full-архив, `MAIN` — основная ветка, `FORK` — начало боковой ветки, `SIDE` — её продолжение, `GAP` — разрыв, `FRAGMENT` — фрагмент после разрыва, `UNREADABLE` — манифест не удалось прочитать, `MISSING` — отсутствующий архив, указанный манифестом. При развилке основной становится ветка с самым ранним `created_utc` (при равенстве — по имени).
+- Итоговые счётчики показывают `Archives` (включая отсутствующие), `passed` (найденные архивы без ошибок, в том числе с неполной проверкой), `missing` и `failed`. Неполная проверка также отражается в `Result: PARTIAL` (сообщение указывает на `--scope chain`).
+- Отсутствие full-архива само по себе не считается ошибкой: `verify --scope chain` выводит примечание и пропускает проверку `base_full`. `PARTIAL` в столбце `Files` означает неполную сверку содержимого, например когда для проверки diff нет предыдущего снимка.
 
 ### Диагностика архиваторов
 

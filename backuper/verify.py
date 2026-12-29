@@ -3,13 +3,19 @@
 Order of checks per archive (:func:`verify_archive`):
 
 1. the archive file exists,
-2. the ``.sha256`` sidecar (missing -> note; mismatch -> deferred decision),
-3. backend integrity test (optional repair for recoverable damage),
-4. structural: manifest + files.json parse, every service member is
-   readable, and the archive listing matches the expectations (reusing
+2. with ``check_hash``: the ``.sha256`` sidecar (missing -> note;
+   mismatch -> deferred decision),
+3. with ``check_archiver``: manifest + snapshot metadata, backend
+   integrity test (optional repair for recoverable damage), and
+   structural checks -- every service member is readable and the archive
+   listing matches the expectations (reusing
    :func:`backuper.archiver.cross_check_entries`),
-5. self-heal: a missing sidecar is regenerated after successful
+4. self-heal: a missing sidecar is regenerated after successful
    verification.
+
+With ``check_archiver=False`` only the sidecar hash is verified (no
+manifest, listing, archiver or keys). With ``check_hash=False`` the
+sidecar is skipped entirely except for the repair flow's sidecar write.
 
 For ENCRYPTED archives (``manifest.encryption == ENCRYPTION_DATA``) one
 gate runs before any slow step (no partial results): the DEK
@@ -75,8 +81,8 @@ from backuper.progress import PercentProgress, fmt_duration
 from backuper.scanner import leaves
 
 # Mode disclaimers printed as report notes (exact text is user-facing).
-_SHA256_ONLY_NOTE = "check: sha256 only (archive content and manifest were not verified)"
-_CHAIN_ONLY_NOTE = "check: linkage-only (sha256 and {test_label} were not verified)"
+_HASH_ONLY_NOTE = "check: hash only (archive content was not verified with the archiver)"
+_CHAIN_ONLY_NOTE = "check: linkage-only (hash and {test_label} were not verified)"
 
 
 @dataclass
@@ -209,7 +215,7 @@ def _wrap_raw_sink(
 
 
 def _verify_sha256_only(report: VerifyReport, *, accept_new_hash: bool) -> None:
-    """Hash-only sidecar verification (``--check sha256``).
+    """Hash-only sidecar verification (``--hash yes --archiver-test no``).
 
     Never touches the manifest, the listing or the archiver. A read error is
     reported as a problem instead of escaping (the archive can still be a
@@ -264,15 +270,21 @@ def verify_archive(
     runner: ArchiveRunner | None,
     archive: Path,
     *,
-    fix: bool,
+    fix: bool = False,
     accept_new_hash: bool = False,
     expected_files: dict[str, int] | None = None,
     recipient_private_pem: bytes | None = None,
     recipient_key_id: str | None = None,
-    check: str = "all",
+    check_hash: bool = True,
+    check_archiver: bool = False,
     raw_sink: Callable[[str, object], None] | None = None,
 ) -> VerifyReport:
-    """Verify one archive; ``fix=True`` enables repair/sidecar self-healing.
+    """Verify one archive; ``fix=True`` enables repair via the recovery record.
+
+    ``check_hash`` verifies the ``.sha256`` sidecar; ``check_archiver``
+    loads manifest/snapshot metadata, unlocks encrypted archives, lists and
+    integrity-tests the archive, and runs the structural checks. At least
+    one of the two must be enabled.
 
     ``expected_files`` (name -> expected unpacked size) overrides the
     user-file expectations for DIFF archives in chain mode; for full
@@ -290,12 +302,14 @@ def verify_archive(
     fails the whole archive BEFORE the sha256/listing/integrity steps --
     no partial results.
     """
+    if not check_hash and not check_archiver:
+        raise ValueError("verify_archive requires check_hash or check_archiver")
     report = VerifyReport(archive=Path(archive), ok=True)
-    # Selected stages stay SKIPPED until reached; "-" is reserved for other modes.
-    report.content_status = "NOT CHECKED" if check == "chain" else "FAILED"
-    if check in ("all", "sha256"):
+    # Selected stages stay SKIPPED until reached; "-" is reserved for disabled checks.
+    report.content_status = "FAILED"
+    if check_hash:
         report.sha256_status = "SKIPPED"
-    if check in ("all", "rar"):
+    if check_archiver:
         report.rar_status = report.files_status = "SKIPPED"
 
     # 1. exists -----------------------------------------------------------
@@ -305,8 +319,8 @@ def verify_archive(
         return report
 
     # 1b. hash-only: no manifest, no listing, no archiver ------------------
-    if check == "sha256":
-        report.notes.append(_SHA256_ONLY_NOTE)
+    if not check_archiver:
+        report.notes.append(_HASH_ONLY_NOTE)
         _verify_sha256_only(report, accept_new_hash=accept_new_hash)
         report.ok = not report.problems
         if report.ok:
@@ -329,19 +343,12 @@ def verify_archive(
         manifest = chain.load_manifest(runner, report.archive)
         snapshot = chain.load_snapshot(runner, report.archive)
     except EpochError as exc:
-        if check != "chain":
-            report.files_status = "FAILED"
+        report.files_status = "FAILED"
         report.problems.append(f"manifest/files.json unreadable: {exc}")
         report.ok = False
         return report
     report.manifest = manifest
     report.snapshot = snapshot
-
-    # 2a. linkage-only: metadata is all this mode checks ----------------------
-    if check == "chain":
-        report.notes.append(_CHAIN_ONLY_NOTE.format(test_label=backend.TEST_LABEL))
-        report.ok = not report.problems
-        return report
 
     # 2b. encrypted-manifest gate: the DEK password BEFORE any slow
     #     verification step; a failure here fails the whole archive (no
@@ -361,11 +368,11 @@ def verify_archive(
             report.ok = False
             return report
 
-    # 3. sidecar (skipped by --check archive) --------------------------------
+    # 3. sidecar (skipped when check_hash is False) --------------------------
     sidecar_missing = False
     sha_mismatch = False
     actual_digest: str | None = None
-    if check != "rar":
+    if check_hash:
         sidecar = Path(str(report.archive) + ".sha256")
         sidecar_missing = not sidecar.is_file()
         if sidecar_missing:
@@ -435,7 +442,6 @@ def verify_archive(
             recipient_private_pem=recipient_private_pem,
             recipient_key_id=recipient_key_id,
             expected_files=expected_files,
-            check=check,
             raw_sink=raw_sink,
         )
         report.repaired = repaired
@@ -448,7 +454,7 @@ def verify_archive(
         # listing and re-run structural checks on the replaced archive so
         # the report never reflects stale pre-repair data.
         report.rar_status = "OK"
-        if check != "rar":
+        if check_hash:
             report.sha256_status = "SKIPPED"
         post_ok = True
         post_problems: list[str] = []
@@ -751,7 +757,6 @@ def repair_flow(
     recipient_private_pem: bytes | None = None,
     recipient_key_id: str | None = None,
     expected_files: dict[str, int] | None = None,
-    check: str = "all",
     raw_sink: Callable[[str, object], None] | None = None,
 ) -> tuple[bool, bool, list[str], list[str]]:
     """Repair ``archive`` via its recovery record.
@@ -1157,14 +1162,20 @@ def verify_chain(
     runner: ArchiveRunner,
     epoch_dir: Path,
     *,
-    fix: bool,
+    fix: bool = False,
     accept_new_hash: bool = False,
     recipient_private_pem: bytes | None = None,
     recipient_key_id: str | None = None,
-    check: str = "all",
+    check_hash: bool = True,
+    check_archiver: bool = False,
     raw_sink: Callable[[str, object], None] | None = None,
 ) -> list[VerifyReport]:
-    """Analyze every manifest first, then snapshots and archive contents."""
+    """Analyze every manifest first, then snapshots and archive contents.
+
+    With ``check_archiver=False`` snapshots and exact diff expectations are
+    not loaded and only sidecar hashes are checked (or, when ``check_hash``
+    is also False, only the chain linkage analysis runs).
+    """
     backend = backend_for(runner)
     if fix and not backend.SUPPORTS_REPAIR:
         raise EpochError(f"--fix is not supported for {backend.FORMAT} archives")
@@ -1224,8 +1235,8 @@ def verify_chain(
             if "base_full" in problem or "uniquely resolvable" in problem:
                 print(f"Chain issue {report.archive.name}: {problem}")
 
-    # Linkage-only deliberately stops here; sha256 mode also avoids snapshots.
-    if check == "chain":
+    # Linkage-only deliberately stops here; hash-only mode also avoids snapshots.
+    if not check_hash and not check_archiver:
         for report in reports:
             report.notes.append(_CHAIN_ONLY_NOTE.format(test_label=backend.TEST_LABEL))
             report.content_status = "NOT CHECKED"
@@ -1234,9 +1245,9 @@ def verify_chain(
         return reports
 
     # Phase 3: snapshots and exact diff expectations are only read/derived
-    # after chain analysis has completed.
+    # after chain analysis has completed, and only when the archiver checks run.
     snapshots: dict[str, Snapshot] = {}
-    if check not in ("sha256",):
+    if check_archiver:
         for archive in archives:
             if archive.name not in manifests:
                 continue
@@ -1246,7 +1257,7 @@ def verify_chain(
                 errors[archive.name] = str(exc)
 
     expectations: dict[str, dict[str, int]] = {}
-    if check not in ("chain", "sha256"):
+    if check_archiver:
         for name, manifest in manifests.items():
             if manifest.archive_type != "diff":
                 continue
@@ -1267,7 +1278,9 @@ def verify_chain(
             runner, report.archive, fix=fix, accept_new_hash=accept_new_hash,
             expected_files=expectations.get(report.archive.name),
             recipient_private_pem=recipient_private_pem,
-            recipient_key_id=recipient_key_id, check=check, raw_sink=raw_sink)
+            recipient_key_id=recipient_key_id,
+            check_hash=check_hash, check_archiver=check_archiver,
+            raw_sink=raw_sink)
         report.sha256_status = checked.sha256_status
         report.rar_status = checked.rar_status
         report.files_status = checked.files_status
@@ -1279,7 +1292,7 @@ def verify_chain(
         report.snapshot = report.snapshot or checked.snapshot
         if checked.problems:
             report.content_status = "FAILED"
-        elif check == "sha256":
+        elif not check_archiver:
             report.content_status = "HASH ONLY"
         elif (report.manifest is not None
               and report.manifest.archive_type == "diff"

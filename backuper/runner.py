@@ -187,7 +187,7 @@ def _free_archive_ts(epoch_dir: Path, archive_type: str) -> str:
     bug: within one second "..._diff" sorts BEFORE "..._full" ("d" < "f"),
     so a diff created in the same second as its epoch's full (or tip) would
     name-sort before it and corrupt the filename-ordered chain that tip
-    selection, list linkage and verify --chain all rely on.
+    selection, list linkage and verify --scope chain all rely on.
     """
     archives = sorted(p.stem for p in chain.epoch_archives(epoch_dir)) \
         if epoch_dir.is_dir() else []
@@ -501,7 +501,7 @@ _CONFIG_TEMPLATE = """\
 #   1. set 'source' below (the directory to back up)
 #   2. backuper full <this directory>      -> starts the first epoch
 #   3. backuper diff <this directory>      -> incremental run into the newest epoch
-#   4. backuper verify <this directory> [--chain]   /  backuper list <this directory>
+#   4. backuper verify <this directory> [--scope chain|last]   /  backuper list <this directory>
 
 # Exactly ONE source directory (absolute path, required before the first full).
 source: {source}
@@ -1270,20 +1270,21 @@ def _verify_run_log_header(
     *,
     epoch_dir: Path,
     job_dir: Path,
-    mode: str,
-    chain_mode: bool,
+    scope: str,
+    check_hash: bool,
+    check_archiver: bool,
     fix: bool,
     accept_new_hash: bool,
-    check: str | None,
 ) -> str:
     """Plain-text header written at the top of every verify run log."""
     now_local = datetime.datetime.now()
     now_utc = datetime.datetime.now(datetime.UTC)
-    command = ["verify"]
-    if check is not None:
-        command += ["--check", check]
-    if chain_mode:
-        command.append("--chain")
+    command = [
+        "verify",
+        "--scope", scope,
+        "--hash", "yes" if check_hash else "no",
+        "--archiver-test", "yes" if check_archiver else "no",
+    ]
     if fix:
         command.append("--fix")
     if accept_new_hash:
@@ -1293,8 +1294,11 @@ def _verify_run_log_header(
         f"started_local: {now_local.strftime('%Y-%m-%d %H:%M:%S')}",
         f"started_utc: {now_utc.strftime('%Y-%m-%d %H:%M:%SZ')}",
         f"backuper: {__version__}",
-        f"mode: {mode}",
-        f"scope: {'chain' if chain_mode else 'tip'}",
+        f"scope: {scope}",
+        f"hash: {'yes' if check_hash else 'no'}",
+        f"archiver-test: {'yes' if check_archiver else 'no'}",
+        f"fix: {'yes' if fix else 'no'}",
+        f"accept-new-hash: {'yes' if accept_new_hash else 'no'}",
         f"job_dir: {job_dir}",
         f"epoch_dir: {epoch_dir}",
         f"command: {' '.join(command)}",
@@ -1308,28 +1312,27 @@ def cmd_verify(
     job_dir: Path,
     epoch: str | None,
     *,
-    chain_mode: bool,
-    fix: bool,
+    scope: str = "chain",
+    check_hash: bool = True,
+    check_archiver: bool = False,
+    fix: bool = False,
     accept_new_hash: bool = False,
     rar_path: str | None,
     seven_zip_path: str | None = None,
     recipient_private_key_path: str | None = None,
-    check: str | None = None,
 ) -> int:
     """Verify the epoch tip (or the whole chain with linkage checks)."""
-    mode = "archive" if check == "rar" else check or "all"
-    if mode not in ("all", "sha256", "archive", "chain"):
+    if scope not in ("chain", "last"):
+        raise ConfigError(f"unknown verify scope {scope!r} (choose chain or last)")
+    if fix and not check_archiver:
+        raise ConfigError("--fix requires --archiver-test yes")
+    if accept_new_hash and not check_hash:
+        raise ConfigError("--accept-new-hash requires --hash yes")
+    if scope == "last" and not check_hash and not check_archiver:
         raise ConfigError(
-            f"unknown verify check mode {mode!r} (choose sha256, archive, rar or chain)")
-    if fix and mode in ("sha256", "chain"):
-        raise ConfigError(
-            "--fix requires the archive check (--check archive or the default mode)")
-    if accept_new_hash and mode in ("archive", "chain"):
-        raise ConfigError(
-            "--accept-new-hash requires a sha256 check "
-            "(--check sha256 or the default mode)")
-    if mode == "chain":
-        chain_mode = True
+            "nothing to verify: --hash no and --archiver-test no disable every "
+            "check; enable --hash yes and/or --archiver-test yes, or use "
+            "--scope chain for the linkage check")
 
     job_dir = _abs_dir(job_dir)
     if not job_dir.is_dir():
@@ -1343,9 +1346,9 @@ def cmd_verify(
             raise EpochError(f"--fix is not supported for {fix_fmt} archives")
 
     header = _verify_run_log_header(
-        epoch_dir=epoch_dir, job_dir=job_dir, mode=mode,
-        chain_mode=chain_mode, fix=fix,
-        accept_new_hash=accept_new_hash, check=check)
+        epoch_dir=epoch_dir, job_dir=job_dir, scope=scope,
+        check_hash=check_hash, check_archiver=check_archiver,
+        fix=fix, accept_new_hash=accept_new_hash)
     log = runlog.open_run_log(epoch_dir, job_dir, header)  # warn-only, never fatal
     start = time.monotonic()
     exit_code: int | None = 0
@@ -1367,9 +1370,9 @@ def cmd_verify(
             fmt = format_of(tip)
             if fix and not backend_for_format(fmt).SUPPORTS_REPAIR:
                 raise EpochError(f"--fix is not supported for {fmt} archives")
-            # Every chain check reads manifests; a hash-only tip check does not.
+            # Every chain check reads manifests; archiver checks need the executable.
             runner: ArchiveRunner | None = None
-            if chain_mode or mode != "sha256":
+            if scope == "chain" or check_archiver:
                 runner, version = _resolve_archiver(fmt, rar_path, seven_zip_path)
                 print(f"{fmt}: {version} ({runner.path})")
 
@@ -1383,8 +1386,8 @@ def cmd_verify(
             # for encrypted archives when none is available.
             recipient_private_pem: bytes | None = None
             recipient_key_id: str | None = None
-            config_path = job_dir / CONFIG_NAME
-            if mode != "sha256":
+            if check_archiver:
+                config_path = job_dir / CONFIG_NAME
                 _warn_private_keys_next_to_config(config_path)
                 cfg: Config | None = None
                 if config_path.is_file():
@@ -1396,39 +1399,39 @@ def cmd_verify(
                               file=sys.stderr)
                     else:
                         recipient_key_id = cfg.recipient_key_id
-                if mode in ("all", "archive"):
-                    priv_path: Path | None = None
-                    if recipient_private_key_path is not None:
-                        priv_path = Path(recipient_private_key_path)
-                    elif cfg is not None and cfg.encryption_enabled:
-                        candidate = private_key_path(config_path, "recipient")
-                        if candidate.is_file():
-                            priv_path = candidate
-                    if priv_path is not None:
-                        try:
-                            recipient_private_pem = priv_path.read_bytes()
-                        except OSError as exc:
-                            raise ConfigError(
-                                f"cannot read the recipient private key "
-                                f"{priv_path}: {exc}") from exc
+                priv_path: Path | None = None
+                if recipient_private_key_path is not None:
+                    priv_path = Path(recipient_private_key_path)
+                elif cfg is not None and cfg.encryption_enabled:
+                    candidate = private_key_path(config_path, "recipient")
+                    if candidate.is_file():
+                        priv_path = candidate
+                if priv_path is not None:
+                    try:
+                        recipient_private_pem = priv_path.read_bytes()
+                    except OSError as exc:
+                        raise ConfigError(
+                            f"cannot read the recipient private key "
+                            f"{priv_path}: {exc}") from exc
 
             raw_sink = log.raw_archive if log is not None else None
-            verify_mode = "rar" if mode == "archive" else mode
-            if chain_mode:
+            if scope == "chain":
                 assert runner is not None  # chain checks always read manifests
                 reports = verify_chain(
                     runner, epoch_dir, fix=fix,
                     accept_new_hash=accept_new_hash,
                     recipient_private_pem=recipient_private_pem,
                     recipient_key_id=recipient_key_id,
-                    check=verify_mode, raw_sink=raw_sink)
+                    check_hash=check_hash, check_archiver=check_archiver,
+                    raw_sink=raw_sink)
             else:
                 reports = [verify_archive(
                     runner, tip, fix=fix,
                     accept_new_hash=accept_new_hash,
                     recipient_private_pem=recipient_private_pem,
                     recipient_key_id=recipient_key_id,
-                    check=verify_mode, raw_sink=raw_sink)]
+                    check_hash=check_hash, check_archiver=check_archiver,
+                    raw_sink=raw_sink)]
 
             _print_manifest_encryption_status(reports)
             # The legacy per-archive printer labels every non-failure "OK",
@@ -1437,14 +1440,17 @@ def cmd_verify(
                 print_reports(reports)
             else:
                 # Preserve the single-tip CLI's integrity verdict, scoped to
-                # the two completed checks, never to the exact file list.
-                if not chain_mode and reports[0].ok:
+                # the completed checks, never to the exact file list.
+                if scope == "last" and reports[0].ok:
                     tip_report = reports[0]
                     if (getattr(tip_report, "files_status", None) == "PARTIAL"
-                            and getattr(tip_report, "sha256_status", None) == "OK"
-                            and getattr(tip_report, "rar_status", None) == "OK"):
-                        print("Files PARTIAL (use --chain for exact comparison); "
-                              f"SHA256 + {_format_label(fmt)} only: 1 archive(s) verified OK "
+                            and getattr(tip_report, "rar_status", None) == "OK"
+                            and (not check_hash
+                                 or getattr(tip_report, "sha256_status", None) == "OK")):
+                        checks = (f"SHA256 + {_format_label(fmt)} only" if check_hash
+                                  else f"{_format_label(fmt)} only")
+                        print("Files PARTIAL (use --scope chain for exact comparison); "
+                              f"{checks}: 1 archive(s) verified OK "
                               f"{tip_report.archive.name}")
                 notes = dict.fromkeys(note for r in reports for note in getattr(r, "notes", ()))
                 for note in notes:
@@ -1453,7 +1459,9 @@ def cmd_verify(
                     for problem in getattr(report, "problems", ()):
                         print(f"{report.archive.name}: error: {problem}", file=sys.stderr)
             exit_code = 3 if any(not r.ok for r in reports) else 0
-            _print_verify_summary(reports, epoch=epoch_dir.name, chain_mode=chain_mode, mode=mode)
+            _print_verify_summary(
+                reports, epoch=epoch_dir.name, scope=scope,
+                check_hash=check_hash, check_archiver=check_archiver)
             return exit_code
         except BackuperError as exc:
             exit_code = exc.exit_code
@@ -1486,14 +1494,15 @@ def _format_label(fmt: str) -> str:
     return "RAR" if fmt == "rar" else fmt
 
 
-def _print_verify_summary(reports, *, epoch: str, chain_mode: bool, mode: str) -> None:
+def _print_verify_summary(
+    reports, *, epoch: str, scope: str, check_hash: bool, check_archiver: bool) -> None:
     """Render the final report to both the terminal and the active run-log tee."""
     reports = sorted(reports, key=lambda r: r.archive.name)
     fmt = format_of(reports[0].archive)
     header = ("#", "Archive", "Chain", "SHA256", _format_label(fmt), "Files")
     present_names = {r.archive.name for r in reports}
     missing_names = set()
-    if chain_mode:
+    if scope == "chain":
         for report in reports:
             manifest = getattr(report, "manifest", None)
             if manifest is None:
@@ -1518,7 +1527,7 @@ def _print_verify_summary(reports, *, epoch: str, chain_mode: bool, mode: str) -
         if report is None:
             rows.append((str(index), name, "MISSING", "-", "-", "-"))
             continue
-        label = getattr(report, "chain_label", "-") if chain_mode else "-"
+        label = getattr(report, "chain_label", "-") if scope == "chain" else "-"
         rows.append((str(index), name, label, getattr(report, "sha256_status", "-"),
                      getattr(report, "rar_status", "-"), getattr(report, "files_status", "-")))
         if not report.ok:
@@ -1544,7 +1553,10 @@ def _print_verify_summary(reports, *, epoch: str, chain_mode: bool, mode: str) -
                 diagnostics.append(f"#{index}: {problem}")
 
     print("\n=== Verify summary ===")
-    print(f"Epoch: {epoch}    Mode: {'chain' if chain_mode else 'single'} ({mode})\n")
+    print(
+        f"Epoch: {epoch}    Scope: {scope} "
+        f"(hash={'yes' if check_hash else 'no'}, "
+        f"archiver-test={'yes' if check_archiver else 'no'})\n")
     widths = [max(map(len, column)) for column in zip(header, *rows, strict=True)]
     rule = "+" + "+".join("-" * (width + 2) for width in widths) + "+"
     print(rule)
@@ -1556,7 +1568,7 @@ def _print_verify_summary(reports, *, epoch: str, chain_mode: bool, mode: str) -
             print(rule)
     print(rule)
     print()
-    if chain_mode:
+    if scope == "chain":
         print("Main chain: " + (" -> ".join(main) or "(none)"))
     for full in sorted(missing):
         print(f"Warning: missing full archive {full} (required for restore)")
@@ -1568,18 +1580,28 @@ def _print_verify_summary(reports, *, epoch: str, chain_mode: bool, mode: str) -
     total = len(rows)
     passed = len(reports) - failed
     counts = f"Archives: {total}; passed: {passed}; missing: {len(missing_names)}; failed: {failed}"
-    if chain_mode:
+    if scope == "chain":
         counts += f"; forks: {len(forks)}; gaps: {gaps}"
     print(counts)
     result = "FAILED" if failed else "PARTIAL" if partial else "OK"
     if result == "OK":
-        print({
-            "all": f"{total} archive(s) verified OK",
-            "sha256": f"{total} archive(s) sha256 OK (content and manifest were not verified)",
-            "archive": (f"{total} archive(s) verified OK "
-                        f"({backend_for_format(fmt).TEST_LABEL} + structure; sha256 not checked)"),
-            "chain": f"chain linkage OK for {total} archive(s) (content not checked)",
-        }["archive" if mode == "rar" else mode])
+        test_label = backend_for_format(fmt).TEST_LABEL
+        if check_hash and check_archiver:
+            message = f"{total} archive(s) verified OK"
+        elif check_archiver:
+            message = (f"{total} archive(s) verified OK "
+                       f"({test_label} + structure; hash not checked)")
+        elif check_hash:
+            if scope == "chain":
+                message = (f"{total} archive(s) hash OK; chain linkage OK "
+                           f"(content not verified)")
+            else:
+                message = (f"{total} archive(s) hash OK "
+                           f"(content and manifest were not verified)")
+        else:
+            message = (f"chain linkage OK for {total} archive(s) "
+                       f"(content not checked)")
+        print(message)
     print(f"Result: {result}")
 
 
@@ -1652,7 +1674,7 @@ def cmd_list(job_dir: Path, rar_path: str | None = None, *, seven_zip_path: str 
             elif (full is None and manifest.previous_filename is not None
                     and chain.is_full_name(manifest.previous_filename)):
                 # the chain continues from a diff after the epoch full was
-                # deleted/moved away (verify --chain tolerates this too)
+                # deleted/moved away (verify --scope chain tolerates this too)
                 marker = "\u2713 linked (full missing)"   # ✓
             else:
                 marker = "\u2717 broken"          # ✗

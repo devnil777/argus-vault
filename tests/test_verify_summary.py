@@ -10,8 +10,9 @@ from backuper.verify import VerifyReport
 TITLE = "=== Verify summary ==="
 
 
-def _summary(capsys, reports, *, chain=True, mode="all"):
-    _print_verify_summary(reports, epoch="2026-01-01", chain_mode=chain, mode=mode)
+def _summary(capsys, reports, *, scope="chain", check_hash=True, check_archiver=True):
+    _print_verify_summary(reports, epoch="2026-01-01", scope=scope,
+                          check_hash=check_hash, check_archiver=check_archiver)
     captured = capsys.readouterr()
     assert not captured.err
     return captured.out.strip()
@@ -35,7 +36,8 @@ def test_sorted_aligned_table_and_numbered_main_chain(capsys):
                                 chain_label="BASE", sha256_status="REGENERATED",
                                 rar_status="OK", files_status="OK"))
     output = _summary(capsys, reports)
-    assert output.startswith(f"{TITLE}\nEpoch: 2026-01-01    Mode: chain (all)")
+    assert output.startswith(
+        f"{TITLE}\nEpoch: 2026-01-01    Scope: chain (hash=yes, archiver-test=yes)")
     table = _table(output)
     assert table[0] == ["#", "Archive", "Chain", "SHA256", "RAR", "Files"]
     assert table[1] == ["1", "01_a_much_longer_full.rar", "BASE", "REGENERATED", "OK", "OK"]
@@ -75,7 +77,7 @@ def test_forks_group_siblings_and_gaps_exclude_descendants(capsys):
 def test_missing_full_warns_once_even_in_linkage_only_mode(capsys):
     reports = [VerifyReport(Path(name), ok=True, chain_label="MAIN", missing_full="base.rar",
                             content_status="NOT CHECKED") for name in ("a.rar", "b.rar")]
-    output = _summary(capsys, reports, mode="chain")
+    output = _summary(capsys, reports, check_hash=False, check_archiver=False)
     assert output.count("base.rar") == output.count("required for restore") == 1
     assert "chain linkage OK" not in output
     assert output.endswith("Result: PARTIAL")
@@ -122,8 +124,9 @@ def test_partial_check_without_missing_full(capsys, field):
 
 def test_single_hash_check_with_minimal_report(capsys):
     report = SimpleNamespace(archive=Path("tip.rar"), ok=True, sha256_status="OK", chain_label="MAIN")
-    output = _summary(capsys, [report], chain=False, mode="sha256")
-    assert "Mode: single (sha256)" in output
+    output = _summary(capsys, [report], scope="last",
+                      check_hash=True, check_archiver=False)
+    assert "Scope: last (hash=yes, archiver-test=no)" in output
     assert _table(output)[1] == ["1", "tip.rar", "-", "OK", "-", "-"]
     assert "Main chain" not in output and "forks:" not in output
     assert output.endswith("Result: OK")
@@ -135,7 +138,7 @@ def test_cli_failed_hash_in_summary_and_log(job, capsys):
     tip = job.tip()
     tip.with_suffix(".rar.sha256").write_text(f"{'0' * 64} *{tip.name}\n", encoding="utf-8")
     capsys.readouterr()
-    assert run_cli(["verify", job.dir, "--check", "sha256"]) == 3
+    assert run_cli(["verify", job.dir, "--scope", "last"]) == 3
     stdout = capsys.readouterr().out
     summary = stdout[stdout.index(TITLE):]
     assert _table(summary)[1] == ["1", tip.name, "-", "FAILED", "-", "-"]
@@ -155,7 +158,7 @@ def test_cli_summary_matches_log_immediately_before_footer(job, capsys, missing_
     if missing_full:
         full.unlink()
     capsys.readouterr()
-    assert run_cli(["verify", job.dir, "--chain"]) == 0
+    assert run_cli(["verify", job.dir, "--archiver-test", "yes"]) == 0
     stdout = capsys.readouterr().out
     log_path, = job.latest_epoch().glob("*_verify.log")
     log = log_path.read_text(encoding="utf-8")

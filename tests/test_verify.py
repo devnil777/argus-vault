@@ -51,14 +51,15 @@ def _make_full_and_diff(job):
 
 def test_verify_intact_single_and_chain(job, capsys):
     _make_full_and_diff(job)
-    assert run_cli(["verify", job.dir]) == 0
+    assert run_cli(
+        ["verify", job.dir, "--scope", "last", "--archiver-test", "yes"]) == 0
     out = capsys.readouterr().out
     assert "sha256 check:" in out
     assert "rar t:" in out
     assert "listed" in out
     assert "reading archive metadata" in out
     assert "listing " in out
-    assert run_cli(["verify", job.dir, "--chain"]) == 0
+    assert run_cli(["verify", job.dir, "--archiver-test", "yes"]) == 0
     chain_out = capsys.readouterr().out
     assert "preparing chain verification (" in chain_out
     assert "metadata loaded in" in chain_out
@@ -71,7 +72,8 @@ def test_verify_regenerates_missing_sidecar(job, capsys):
     sidecar = full.with_name(full.name + ".sha256")
     sidecar.unlink()
 
-    assert run_cli(["verify", job.dir]) == 0
+    assert run_cli(
+        ["verify", job.dir, "--scope", "last", "--archiver-test", "yes"]) == 0
     assert sidecar.is_file()
     out = capsys.readouterr().out
     assert "regenerated" in out
@@ -88,14 +90,18 @@ def test_verify_tampered_sidecar_fails_then_fix_regenerates(job, capsys):
 
     # 1) mismatch + --fix: still fails, sidecar unchanged, no backup
     sidecar.write_text("0" * 64 + " *" + full.name + "\n", encoding="utf-8")
-    assert run_cli(["verify", job.dir, "--fix"]) == 3
+    assert run_cli(
+        ["verify", job.dir, "--scope", "last", "--archiver-test", "yes",
+         "--fix"]) == 3
     captured = capsys.readouterr()
     assert "sha256 mismatch" in captured.err + captured.out
     assert sidecar.read_text(encoding="utf-8") == "0" * 64 + " *" + full.name + "\n"
     assert list(full.parent.glob(full.name + ".sha256.bak-*")) == []
 
     # 2) mismatch + --accept-new-hash: succeeds, sidecar updated, backup kept
-    assert run_cli(["verify", job.dir, "--accept-new-hash"]) == 0
+    assert run_cli(
+        ["verify", job.dir, "--scope", "last", "--archiver-test", "yes",
+         "--accept-new-hash"]) == 0
     m = re.fullmatch(r"([0-9a-f]{64}) \*" + re.escape(full.name) + r"\n",
                       sidecar.read_text(encoding="utf-8"))
     assert m and m.group(1) == sha256_file(full)
@@ -110,7 +116,9 @@ def test_verify_tampered_sidecar_fails_then_fix_regenerates(job, capsys):
     import subprocess
     subprocess.run([str(conftest.RAR_PATH), "d", "-inul", str(full), "a"],
                    check=True)
-    assert run_cli(["verify", job.dir, "--accept-new-hash"]) == 3
+    assert run_cli(
+        ["verify", job.dir, "--scope", "last", "--archiver-test", "yes",
+         "--accept-new-hash"]) == 3
     captured = capsys.readouterr()
     assert "sha256 mismatch" in captured.err + captured.out
     assert sidecar.read_text(encoding="utf-8") == "0" * 64 + " *" + full.name + "\n"
@@ -128,11 +136,14 @@ def test_verify_real_damage_fails_then_fix_repairs(job, tmp_path, capsys):
     diff.write_bytes(bytes(raw))
 
     try:
-        assert run_cli(["verify", job.dir]) == 3
+        assert run_cli(
+            ["verify", job.dir, "--scope", "last", "--archiver-test", "yes"]) == 3
         assert "damaged" in capsys.readouterr().err
 
-        assert run_cli(["verify", job.dir, "--fix"]) == 0
-        assert run_cli(["verify", job.dir, "--chain"]) == 0
+        assert run_cli(
+            ["verify", job.dir, "--scope", "last", "--archiver-test", "yes",
+             "--fix"]) == 0
+        assert run_cli(["verify", job.dir, "--archiver-test", "yes"]) == 0
 
         # the repaired archive must not have left repair artifacts behind
         assert list(diff.parent.glob("fixed.*")) == []
@@ -156,7 +167,7 @@ def test_repair_flow_needs_no_signing_material(job, tmp_path):
     ok, repaired, _notes, problems = repair_flow(job.rar, diff)
     assert ok, problems
     assert repaired
-    report = verify_archive(job.rar, diff, fix=False)
+    report = verify_archive(job.rar, diff, fix=False, check_archiver=True)
     assert report.ok, report.problems
     assert list(diff.parent.glob("fixed.*")) == []
     assert list(diff.parent.glob("rebuilt.*")) == []
@@ -173,7 +184,7 @@ def test_chain_verify_tolerates_missing_full_with_notes(job, capsys):
 
     job.full_archive().unlink()        # full gone, diff still there
 
-    rc = run_cli(["verify", job.dir, "--chain"])
+    rc = run_cli(["verify", job.dir, "--archiver-test", "yes"])
     assert rc == 0
     captured = capsys.readouterr()
     assert "note: epoch has no full archive; base_full linkage was not checked" in captured.out
@@ -192,7 +203,7 @@ def test_verify_chain_checks_linkage_metadata(job):
     (job.src / "sub" / "old.txt").unlink()
     assert run_cli(["diff", job.dir]) == 0
 
-    assert run_cli(["verify", job.dir, "--chain"]) == 0
+    assert run_cli(["verify", job.dir, "--archiver-test", "yes"]) == 0
     diff = job.tip()
     files, _ = stored_files(job, diff)
     assert "a.txt" in files and "sub/old.txt" not in files
@@ -306,7 +317,7 @@ def test_verify_encrypted_archive_ok(rar, tmp_path):
     assert rar_runner.test_archive(rar, target, password=b"0" * 64) == 11
 
     report = verify_archive(
-        rar, target, fix=False,
+        rar, target, fix=False, check_archiver=True,
         recipient_private_pem=_recipient()[0],
         recipient_key_id=_recipient()[2])
     assert report.ok, report.problems
@@ -320,7 +331,7 @@ def test_verify_encrypted_without_private_key_reports_missing_key(
     _craft_encrypted_full(rar, tmp_path, target=target, dek=dek,
                           recipient=_recipient())
 
-    report = verify_archive(rar, target, fix=False)   # no keys at all
+    report = verify_archive(rar, target, fix=False, check_archiver=True)   # no keys at all
     assert not report.ok
     problem = "\n".join(report.problems)
     assert "no recipient private key was provided" in problem
@@ -357,7 +368,7 @@ def test_verify_encrypted_ignores_legacy_sig_member_but_flags_user_sig(
     assert LEGACY_MANIFEST_SIGNATURE_MEMBER in names   # present, yet ignored
 
     report = verify_archive(
-        rar, target, fix=False,
+        rar, target, fix=False, check_archiver=True,
         recipient_private_pem=_recipient()[0],
         recipient_key_id=_recipient()[2])
     assert not report.ok
@@ -375,7 +386,7 @@ def test_verify_encrypted_wrong_recipient_key_fails_gracefully(rar, tmp_path):
                           recipient=_recipient())
     other = crypto.generate_recipient_keypair()    # foreign private key
     report = verify_archive(
-        rar, target, fix=False,
+        rar, target, fix=False, check_archiver=True,
         recipient_private_pem=other[0],
         recipient_key_id=None)
     assert not report.ok
@@ -394,12 +405,13 @@ def test_verify_chain_encrypted_threads_keys(rar, tmp_path):
     _craft_encrypted_full(rar, tmp_path, target=target, dek=dek,
                           recipient=_recipient())
 
-    bad = verify_chain(rar, epoch, fix=False)      # no keys -> clear failure
+    bad = verify_chain(
+        rar, epoch, fix=False, check_archiver=True)      # no keys -> clear failure
     assert len(bad) == 1 and not bad[0].ok
     assert "no recipient private key was provided" in "\n".join(bad[0].problems)
 
     good = verify_chain(
-        rar, epoch, fix=False,
+        rar, epoch, fix=False, check_archiver=True,
         recipient_private_pem=_recipient()[0],
         recipient_key_id=_recipient()[2])
     assert len(good) == 1 and good[0].ok, good[0].problems

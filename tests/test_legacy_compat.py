@@ -79,7 +79,7 @@ def _manifest_json(runner_obj, archive) -> dict:
 
 def test_legacy_chain_verifies_with_explicit_key(legacy_job, rar, capsys):
     assert conftest.run_cli(
-        ["verify", legacy_job, "--chain", "--recipient-private-key", _key(legacy_job)]) == 0
+        ["verify", legacy_job, "--archiver-test", "yes", "--recipient-private-key", _key(legacy_job)]) == 0
     captured = capsys.readouterr()
     out = captured.out
     assert "3 archive(s) verified OK" in out
@@ -93,31 +93,34 @@ def test_legacy_chain_verifies_with_explicit_key(legacy_job, rar, capsys):
 
 def test_legacy_chain_verifies_with_discovered_key(legacy_job, capsys):
     """recipient_private.pem next to config.yaml is discovered automatically."""
-    assert conftest.run_cli(["verify", legacy_job, "--chain"]) == 0
+    assert conftest.run_cli(["verify", legacy_job, "--archiver-test", "yes"]) == 0
     assert "3 archive(s) verified OK" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(
-    ("mode", "summary"),
+    ("mode_args", "summary"),
     [
-        ("rar", "verified OK (rar t + structure; sha256 not checked)"),
-        ("chain", "chain linkage OK for 3 archive(s) (content not checked)"),
-        ("sha256", "3 archive(s) sha256 OK (content and manifest were not verified)"),
+        (["--hash", "no", "--archiver-test", "yes"],
+         "verified OK (rar t + structure; hash not checked)"),
+        (["--hash", "no", "--archiver-test", "no"],
+         "chain linkage OK for 3 archive(s) (content not checked)"),
+        ([], "3 archive(s) hash OK; chain linkage OK (content not verified)"),
     ],
 )
-def test_legacy_chain_verifies_each_check_mode(legacy_job, capsys, mode, summary):
+def test_legacy_chain_verifies_each_check_mode(legacy_job, capsys, mode_args, summary):
     assert conftest.run_cli(
-        ["verify", legacy_job, "--chain", "--check", mode,
+        ["verify", legacy_job, *mode_args,
          "--recipient-private-key", _key(legacy_job)]) == 0
     assert summary in capsys.readouterr().out
 
 
 def test_legacy_tip_only_verify(legacy_job, capsys):
     assert conftest.run_cli(
-        ["verify", legacy_job, "--recipient-private-key", _key(legacy_job)]) == 0
+        ["verify", legacy_job, "--scope", "last", "--archiver-test", "yes",
+         "--recipient-private-key", _key(legacy_job)]) == 0
     out = capsys.readouterr().out
     assert "1 archive(s) verified OK" in out
-    assert f"OK {DIFF2_NAME}" in out
+    assert f"1 archive(s) verified OK {DIFF2_NAME}" in out
 
 
 # ---------------------------------------------------------------------------
@@ -141,7 +144,7 @@ def test_legacy_sig_member_is_ignored_and_user_sig_is_counted(legacy_job, rar):
     assert "docs/contract.pdf.sig" in names
 
     report = conftest.run_cli(
-        ["verify", legacy_job, "--chain", "--recipient-private-key", _key(legacy_job)])
+        ["verify", legacy_job, "--archiver-test", "yes", "--recipient-private-key", _key(legacy_job)])
     assert report == 0
 
 
@@ -188,15 +191,15 @@ def test_legacy_full_repair_keeps_sig_member_ignored(legacy_job, rar, capsys):
     full.write_bytes(bytes(damaged))
 
     assert conftest.run_cli(
-        ["verify", legacy_job, "--chain",
+        ["verify", legacy_job, "--archiver-test", "yes",
          "--recipient-private-key", _key(legacy_job)]) == 3
     assert "damaged" in capsys.readouterr().err
 
     assert conftest.run_cli(
-        ["verify", legacy_job, "--chain", "--fix",
+        ["verify", legacy_job, "--archiver-test", "yes", "--fix",
          "--recipient-private-key", _key(legacy_job)]) == 0
     assert conftest.run_cli(
-        ["verify", legacy_job, "--chain",
+        ["verify", legacy_job, "--archiver-test", "yes",
          "--recipient-private-key", _key(legacy_job)]) == 0
     # no repair leftovers, and the ignored .sig member is still there
     assert list(_epoch(legacy_job).glob("fixed.*")) == []
@@ -249,7 +252,7 @@ def test_legacy_epoch_accepts_new_diffs(legacy_job, rar, monkeypatch, capsys):
 
         # the whole mixed chain verifies: 2 legacy diffs + 2 new ones + full
         assert conftest.run_cli(
-            ["verify", legacy_job, "--chain",
+            ["verify", legacy_job, "--archiver-test", "yes",
              "--recipient-private-key", _key(legacy_job)]) == 0
         assert "5 archive(s) verified OK" in capsys.readouterr().out
     finally:

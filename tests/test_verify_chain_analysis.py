@@ -178,7 +178,8 @@ def test_verify_chain_prints_fork_winner_loser_and_branch(tmp_path, monkeypatch,
         "backuper.verify.chain.load_manifest",
         lambda _runner, archive: manifests[archive.name],
     )
-    reports = verify_chain(object(), epoch, fix=False, check="chain")
+    reports = verify_chain(
+        object(), epoch, fix=False, check_hash=False, check_archiver=False)
     output = capsys.readouterr().out
     assert "Main chain: 00_full.rar -> 20_diff.rar -> 30_diff.rar" in output
     assert "Fork at 00_full.rar: MAIN 20_diff.rar" in output
@@ -245,7 +246,7 @@ def test_chain_errors_do_not_skip_any_archive_content_check(tmp_path, monkeypatc
         return VerifyReport(archive=archive, ok=True, manifest=manifests[archive.name])
 
     monkeypatch.setattr("backuper.verify.verify_archive", fake_verify)
-    reports = verify_chain(object(), tmp_path, fix=False)
+    reports = verify_chain(object(), tmp_path, fix=False, check_archiver=True)
     assert visited == [path.name for path in archives]
     assert reports[0].content_status == "OK"
     assert reports[1].content_status == "PARTIAL"
@@ -278,7 +279,7 @@ def test_verify_chain_phase_order_and_chain_mode_short_circuit(tmp_path, monkeyp
             full_path.name, f"id-{full_path.name}",
         ),
     }
-    def run_trace(check):
+    def run_trace(**kwargs):
         trace = []
         monkeypatch.setattr(
             "backuper.verify.chain.load_manifest",
@@ -306,15 +307,15 @@ def test_verify_chain_phase_order_and_chain_mode_short_circuit(tmp_path, monkeyp
             )
 
         monkeypatch.setattr("backuper.verify.verify_archive", content)
-        verify_chain(object(), epoch, fix=False, check=check)
+        verify_chain(object(), epoch, fix=False, **kwargs)
         return trace
 
-    assert run_trace("all") == [
+    assert run_trace(check_archiver=True) == [
         "manifest:00_full.rar", "manifest:10_diff.rar", "analyze",
         "snapshot:00_full.rar", "snapshot:10_diff.rar",
         "content:00_full.rar", "content:10_diff.rar",
     ]
-    assert run_trace("chain") == [
+    assert run_trace(check_hash=False, check_archiver=False) == [
         "manifest:00_full.rar", "manifest:10_diff.rar", "analyze",
     ]
 
@@ -353,7 +354,7 @@ def test_diff_without_previous_snapshot_is_partial_and_sha_is_hash_only(
         return VerifyReport(archive=archive, ok=True, manifest=manifests[archive.name])
 
     monkeypatch.setattr("backuper.verify.verify_archive", content)
-    reports = verify_chain(object(), epoch, fix=False, check="all")
+    reports = verify_chain(object(), epoch, fix=False, check_archiver=True)
     diff_report = next(r for r in reports if r.archive.name == diff_path.name)
     assert diff_report.content_status == "PARTIAL"
     assert diff_report.ok
@@ -362,5 +363,6 @@ def test_diff_without_previous_snapshot_is_partial_and_sha_is_hash_only(
         return VerifyReport(archive=archive, ok=True)
 
     monkeypatch.setattr("backuper.verify.verify_archive", hash_only)
-    reports = verify_chain(object(), epoch, fix=False, check="sha256")
+    reports = verify_chain(
+        object(), epoch, fix=False, check_hash=True, check_archiver=False)
     assert all(r.content_status == "HASH ONLY" for r in reports)
